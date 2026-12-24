@@ -64,6 +64,7 @@ type InboundCheck struct {
 	Name       string  `json:"name"`
 	Passed     bool    `json:"passed"`
 	Value      int64   `json:"value"`
+	Detail     string  `json:"detail,omitempty"` // readable result of a passing check
 	Reason     string  `json:"reason,omitempty"`
 	IsRPOCheck bool    `json:"is_rpo_check,omitempty"`
 	RPOLagSec  float64 `json:"rpo_lag_seconds,omitempty"`

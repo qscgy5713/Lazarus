@@ -935,7 +935,7 @@
           : '';
 
         const checksHtml = (t.last_checks || []).map(ch => {
-          let detail = ch.passed ? '✓ OK (= ' + escapeHtml(ch.value) + ')' : '✗ ' + escapeHtml(ch.reason || 'FAILED');
+          let detail = ch.passed ? '✓ OK (' + escapeHtml(ch.detail || '= ' + ch.value) + ')' : '✗ ' + escapeHtml(ch.reason || 'FAILED');
           if (ch.is_rpo_check) {
             detail = ch.passed ? '✓ OK (' + formatDurationSec(ch.rpo_lag_seconds) + ' lag)' : '✗ ' + escapeHtml(ch.reason || 'RPO EXCEEDED');
           }

@@ -38,6 +38,7 @@ type RunRecord struct {
 	DurationMs      int64     `json:"duration_ms"`
 	RestoreMs       int64     `json:"restore_ms,omitempty"`
 	FallbackMessage string    `json:"fallback_message,omitempty"`
+	Warnings        []string  `json:"warnings,omitempty"`
 }
 
 // State is the full on-disk record, keyed by target name. Verifying targets

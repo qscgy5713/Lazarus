@@ -57,3 +57,9 @@
 - [x] 增量補丁過濾與排序、Chaos 判定、PagerDuty 事件、雲端備份時間
 - [x] 儀表板 CSS 內嵌與 CSP、專案連結、README 設定名稱
 - [x] 每項補上回歸測試或以 Docker 實測
+
+## 壞備份誤判與顯示修正 (2026-12-24)
+- [x] 截斷的 dump、空備份、沒有 checks 的提醒
+- [x] `database` 設定與自動選用、DEFINER 帳號、pg_dumpall 角色
+- [x] 文字檢查的顯示與個資遮蔽
+- [x] E2E 加入截斷、空備份、`--databases`、DEFINER 案例

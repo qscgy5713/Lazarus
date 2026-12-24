@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata" // timezone and schedule must work on hosts without zoneinfo
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
@@ -249,6 +250,11 @@ type Target struct {
 	// Remediation configures automated incident remediation playbooks triggered
 	// when disaster recovery drills encounter failures.
 	Remediation *RemediationConfig `yaml:"remediation"`
+
+	// Database is the database checks run against, for dumps that carry their
+	// own CREATE DATABASE/USE. Only needed when the backup holds several;
+	// a single one is found automatically.
+	Database string `yaml:"database"`
 
 	// Timezone is the IANA zone (e.g. "Asia/Taipei") assumed for max_rpo
 	// timestamps that carry no offset of their own, such as MySQL DATETIME.
@@ -609,6 +615,16 @@ func (c *Config) applyDefaultsAndValidate() error {
 			t.AgeIdentity = c.AgeIdentity
 		}
 
+		if t.Database != "" {
+			switch t.Engine {
+			case EnginePostgres, EngineMySQL, EngineMongoDB:
+			default:
+				return fmt.Errorf("target %q: database is not supported for engine %q", t.Name, t.Engine)
+			}
+			if strings.ContainsFunc(t.Database, unicode.IsControl) {
+				return fmt.Errorf("target %q: invalid database %q", t.Name, t.Database)
+			}
+		}
 		if err := validateTimezone(t.Timezone); err != nil {
 			return fmt.Errorf("target %q: %w", t.Name, err)
 		}

@@ -60,7 +60,51 @@ func Inspect(ctx context.Context, engine config.Engine, queryFn func(ctx context
 		}
 	}
 
+	if engine == config.EngineMySQL {
+		if err := confirmEmptyMySQLTables(ctx, tables, queryFn); err != nil {
+			return nil, err
+		}
+	}
+
 	return tables, nil
+}
+
+// confirmEmptyMySQLTables looks inside every table that table_rows calls
+// empty. It is an estimate InnoDB updates in the background, so it often still
+// reads 0 for a table that was filled moments ago by the restore.
+func confirmEmptyMySQLTables(ctx context.Context, tables []TableInfo, queryFn func(ctx context.Context, query string) (string, error)) error {
+	var selects []string
+	flush := func() error {
+		if len(selects) == 0 {
+			return nil
+		}
+		raw, err := queryFn(ctx, strings.Join(selects, " UNION ALL "))
+		if err != nil {
+			return fmt.Errorf("count rows of tables reported empty: %w", err)
+		}
+		selects = selects[:0]
+		for _, line := range strings.Split(raw, "\n") {
+			idx, count, ok := strings.Cut(strings.TrimSpace(line), "\t")
+			i, err := strconv.Atoi(idx)
+			n, err2 := strconv.ParseInt(count, 10, 64)
+			if ok && err == nil && err2 == nil && i >= 0 && i < len(tables) {
+				tables[i].RowCount = n
+			}
+		}
+		return nil
+	}
+	for i, t := range tables {
+		if t.RowCount != 0 {
+			continue
+		}
+		selects = append(selects, fmt.Sprintf("SELECT %d, (SELECT count(*) FROM (SELECT 1 FROM `%s` LIMIT 1) t)", i, strings.ReplaceAll(t.Name, "`", "``")))
+		if len(selects) == 200 { // keeps the command line within its limit
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return flush()
 }
 
 func introspectionQuery(engine config.Engine) string {

@@ -588,6 +588,7 @@ type genericCheck struct {
 	Name       string  `json:"name"`
 	Passed     bool    `json:"passed"`
 	Value      int64   `json:"value"`
+	Detail     string  `json:"detail,omitempty"`
 	Reason     string  `json:"reason,omitempty"`
 	IsRPOCheck bool    `json:"is_rpo_check,omitempty"`
 	RPOLagSec  float64 `json:"rpo_lag_seconds,omitempty"`
@@ -649,7 +650,12 @@ func buildGeneric(results []verify.Result) genericPayload {
 			gr.BackupAge = r.Backup.Age(time.Now()).Round(time.Second).String()
 		}
 		for _, c := range r.Checks {
+			detail := ""
+			if c.Passed {
+				detail = c.Summary()
+			}
 			gr.Checks = append(gr.Checks, genericCheck{
+				Detail:     detail,
 				Name:       c.Name,
 				Passed:     c.Passed,
 				Value:      c.Value,

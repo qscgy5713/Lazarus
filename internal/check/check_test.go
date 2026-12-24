@@ -139,13 +139,13 @@ func TestParseScalarErrorMentionsWhatItGot(t *testing.T) {
 func TestEvaluatePattern(t *testing.T) {
 	// Pattern match success
 	passCheck := config.Check{Pattern: "^.+@test\\.local$"}
-	passed, reason := EvaluatePattern("user123@test.local\n", passCheck)
+	passed, reason := evaluatePattern("user123@test.local\n", passCheck)
 	if !passed {
 		t.Errorf("expected pass, got fail: %s", reason)
 	}
 
 	// Pattern match failure
-	failed, reason := EvaluatePattern("user123@realcompany.com\n", passCheck)
+	failed, reason := evaluatePattern("user123@realcompany.com\n", passCheck)
 	if failed {
 		t.Errorf("expected fail for non-matching pattern, got passed")
 	}
@@ -155,13 +155,13 @@ func TestEvaluatePattern(t *testing.T) {
 
 	// NotPattern (prohibited pattern) success (clean output)
 	cleanCheck := config.Check{NotPattern: "^\\d{3}-\\d{2}-\\d{4}$"}
-	passed, reason = EvaluatePattern("REDACTED-SSN\n", cleanCheck)
+	passed, reason = evaluatePattern("REDACTED-SSN\n", cleanCheck)
 	if !passed {
 		t.Errorf("expected pass for non-matching prohibited pattern, got fail: %s", reason)
 	}
 
 	// NotPattern failure (leak detected)
-	leaked, reason := EvaluatePattern("123-45-6789\n", cleanCheck)
+	leaked, reason := evaluatePattern("123-45-6789\n", cleanCheck)
 	if leaked {
 		t.Errorf("expected fail when prohibited pattern matched")
 	}
@@ -175,13 +175,13 @@ func TestEvaluateString(t *testing.T) {
 	chk := config.Check{ExpectString: &expected}
 
 	// Match success (with whitespace trimmed)
-	passed, reason := EvaluateString("  e4d909c290d0fb1ca068ffaddf22cbd0\n", chk)
+	passed, reason := evaluateString("  e4d909c290d0fb1ca068ffaddf22cbd0\n", chk)
 	if !passed {
 		t.Errorf("expected pass, got fail: %s", reason)
 	}
 
 	// Match failure
-	passed, reason = EvaluateString("wrong_checksum", chk)
+	passed, reason = evaluateString("wrong_checksum", chk)
 	if passed {
 		t.Error("expected fail on mismatched string, got pass")
 	}
@@ -260,7 +260,7 @@ func TestStripMySQLPasswordWarning(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 	want := "a,b,c"
-	if ok, reason := EvaluateString(got, config.Check{ExpectString: &want}); !ok {
+	if ok, reason := evaluateString(got, config.Check{ExpectString: &want}); !ok {
 		t.Fatalf("expect_string should pass after stripping: %s", reason)
 	}
 	if out := StripMySQLPasswordWarning("plain"); out != "plain" {
@@ -291,7 +291,7 @@ func TestParseTimestampPostgresAndSubSecondEpochs(t *testing.T) {
 	}
 
 	// All-nil numeric check must fail closed.
-	if passed, _ := Evaluate(42, config.Check{}); passed {
+	if passed, _ := evaluate(42, config.Check{}); passed {
 		t.Fatal("Evaluate with no numeric expectations should fail closed")
 	}
 }
@@ -316,5 +316,43 @@ func TestEvaluateRPOTimezone(t *testing.T) {
 	}
 	if _, _, reason := EvaluateRPO(local(time.Hour), config.Check{MaxRPO: time.Hour}); !strings.Contains(reason, "set timezone") {
 		t.Errorf("reason = %q, want a hint about timezone", reason)
+	}
+}
+
+func TestJudgeDetail(t *testing.T) {
+	str := "v1.2"
+	one := int64(1)
+	for _, tc := range []struct {
+		name, raw string
+		c         config.Check
+		passed    bool
+		summary   string
+	}{
+		{"number", "42\n", config.Check{Min: &one}, true, "= 42"},
+		{"string", "v1.2\n", config.Check{ExpectString: &str}, true, `= "v1.2"`},
+		{"pattern", "苗栗縣\n", config.Check{Pattern: "苗栗"}, true, `= "苗栗縣"`},
+		{"long pattern", strings.Repeat("字", 200), config.Check{Pattern: "字"}, true, `= "` + strings.Repeat("字", 80) + `"... (200 characters)`},
+		{"not pattern", "x***@example.com", config.Check{NotPattern: "gmail"}, true, "no prohibited match"},
+	} {
+		var r Result
+		r.Judge(tc.raw, tc.c)
+		if r.Passed != tc.passed || r.Summary() != tc.summary {
+			t.Errorf("%s: passed=%v summary=%s, want %s", tc.name, r.Passed, r.Summary(), tc.summary)
+		}
+	}
+}
+
+// The value a sanitization check finds is personal data; reports go to chat
+// channels and dashboards.
+func TestProhibitedOutputIsNeverShown(t *testing.T) {
+	for _, c := range []config.Check{
+		{NotPattern: "gmail"},
+		{NotPattern: "gmail", Pattern: "^masked$"},
+	} {
+		var r Result
+		r.Judge("alice@gmail.com", c)
+		if r.Passed || strings.Contains(r.Reason+r.Summary(), "alice") {
+			t.Errorf("%+v: passed=%v reason=%q summary=%q", c, r.Passed, r.Reason, r.Summary())
+		}
 	}
 }

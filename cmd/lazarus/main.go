@@ -850,6 +850,7 @@ targets:
 
 func applyRunRecord(r *verify.Result, run state.RunRecord) {
 	r.VerifiedAt = run.At
+	r.Warnings = run.Warnings
 	r.Passed = run.Passed
 	r.Stage = verify.Stage(run.Stage)
 	r.Duration = time.Duration(run.DurationMs) * time.Millisecond

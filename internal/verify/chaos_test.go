@@ -2,7 +2,9 @@ package verify
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"lazarus/internal/config"
+	"lazarus/internal/restore"
 	"lazarus/internal/state"
 )
 
@@ -228,5 +231,22 @@ func TestInterruptedRunsDoNotOverwriteLastRun(t *testing.T) {
 	RunAllWithProgress(ctx, []config.Target{target}, st, 1, false, "", nil)
 	if ts, _ := st.Get("db"); ts.LastRun == nil || !ts.LastRun.Passed {
 		t.Errorf("LastRun = %+v, want the finished pass", ts.LastRun)
+	}
+}
+
+func TestEmptyBackupFailsAndMissingChecksWarn(t *testing.T) {
+	requireSQLite(t)
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty.db")
+	if out, err := exec.Command("sqlite3", empty, "CREATE TABLE t(x); DROP TABLE t;").CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3: %v: %s", err, out)
+	}
+	res := Run(context.Background(), config.Target{Name: "e", Engine: config.EngineSQLite, Path: empty}, 0, false, false, "")
+	if res.Passed || res.Stage != StageRestore || !errors.Is(res.Err, restore.ErrEmpty) {
+		t.Errorf("empty backup: passed=%v stage=%s err=%v", res.Passed, res.Stage, res.Err)
+	}
+	res = Run(context.Background(), config.Target{Name: "n", Engine: config.EngineSQLite, Path: sqliteBackup(t, dir, "ok.db", 1)}, 0, false, false, "")
+	if !res.Passed || len(res.Warnings) != 1 {
+		t.Errorf("no checks: passed=%v warnings=%v err=%v", res.Passed, res.Warnings, res.Err)
 	}
 }

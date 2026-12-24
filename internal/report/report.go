@@ -111,12 +111,12 @@ func Text(w io.Writer, results []verify.Result, quiet bool) bool {
 			}
 			fmt.Fprintf(w, "      data freshness (RPO): lag %s (status: %s)\n", r.MaxRPOLag.Round(time.Second), rpoStatus)
 		}
+		for _, warning := range r.Warnings {
+			fmt.Fprintf(w, "      WARNING: %s\n", warning)
+		}
 		for _, c := range r.Checks {
 			status := "ok"
-			detail := fmt.Sprintf("= %d", c.Value)
-			if c.IsRPOCheck {
-				detail = fmt.Sprintf("lag %s", c.RPOLag.Round(time.Second))
-			}
+			detail := c.Summary()
 			if !c.Passed {
 				status, detail = "FAILED", c.Reason
 			}
@@ -166,12 +166,14 @@ type jsonResult struct {
 	HasRPOCheck               bool                      `json:"has_rpo_check,omitempty"`
 	MaxRPOLagSec              float64                   `json:"max_rpo_lag_seconds,omitempty"`
 	RPOViolated               bool                      `json:"rpo_violated,omitempty"`
+	Warnings                  []string                  `json:"warnings,omitempty"`
 }
 
 type jsonCheck struct {
 	Name       string  `json:"name"`
 	Passed     bool    `json:"passed"`
 	Value      int64   `json:"value"`
+	Detail     string  `json:"detail,omitempty"` // readable result of a passing check
 	Reason     string  `json:"reason,omitempty"`
 	IsRPOCheck bool    `json:"is_rpo_check,omitempty"`
 	RPOLagSec  float64 `json:"rpo_lag_seconds,omitempty"`
@@ -202,6 +204,7 @@ func JSON(w io.Writer, results []verify.Result) bool {
 			HasRPOCheck:               r.HasRPOCheck,
 			MaxRPOLagSec:              r.MaxRPOLag.Seconds(),
 			RPOViolated:               r.RPOViolated,
+			Warnings:                  r.Warnings,
 		}
 		if r.Err != nil {
 			jr.Error = r.Err.Error()
@@ -235,6 +238,9 @@ func JSON(w io.Writer, results []verify.Result) bool {
 				Value:      c.Value,
 				Reason:     c.Reason,
 				IsRPOCheck: c.IsRPOCheck,
+			}
+			if c.Passed {
+				jc.Detail = c.Summary()
 			}
 			if c.IsRPOCheck {
 				jc.RPOLagSec = c.RPOLag.Seconds()
@@ -366,6 +372,9 @@ func StepSummary(w io.Writer, results []verify.Result) error {
 	for _, r := range results {
 		if !r.VerifiedAt.IsZero() {
 			fmt.Fprintf(w, "- `%s`: last drill at %s\n\n", escapeMDCell(r.Target), r.VerifiedAt.UTC().Format(time.RFC3339))
+		}
+		for _, warning := range r.Warnings {
+			fmt.Fprintf(w, "- :warning: `%s`: %s\n\n", escapeMDCell(r.Target), warning)
 		}
 		if r.ChaosInjected {
 			if r.ChaosPassed {

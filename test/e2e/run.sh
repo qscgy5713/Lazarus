@@ -96,7 +96,14 @@ docker cp "${PREFIX}-rd:/data/dump.rdb" "$BK/redis.rdb" >/dev/null
 
 wait_for 120 docker exec "${PREFIX}-my" mysql -uroot -pp -e 'select 1' || fail "source mysql not ready"
 docker exec "${PREFIX}-my" mysql -uroot -pp shop -e "CREATE TABLE items(id int primary key auto_increment, sku varchar(20)); INSERT INTO items(sku) VALUES ('a'),('b'),('c');" 2>/dev/null
+docker exec "${PREFIX}-my" mysql -uroot -pp shop -e "CREATE TABLE zones(id int); INSERT INTO zones VALUES (1); CREATE USER \`gh'ost\`@\`10.0.0.1\`; GRANT ALL ON *.* TO \`gh'ost\`@\`10.0.0.1\`; CREATE DEFINER=\`gh'ost\`@\`10.0.0.1\` VIEW item_count AS SELECT count(*) AS n FROM items; CREATE DEFINER=\`gh'ost\`@\`10.0.0.1\` VIEW nested AS SELECT n FROM item_count;" 2>/dev/null
 docker exec "${PREFIX}-my" mysqldump -uroot -pp shop 2>/dev/null > "$BK/my.sql"
+docker exec "${PREFIX}-my" mysqldump -uroot -pp --databases shop 2>/dev/null > "$BK/my-databases.sql"
+docker exec "${PREFIX}-my" mysqldump -uroot -pp --all-databases --flush-privileges 2>/dev/null > "$BK/my-all.sql"
+# Broken backups that replay without a single error.
+sed '/^-- Table structure for table `zones`/,$d' "$BK/my.sql" > "$BK/my-cut.sql"
+printf '' | gzip > "$BK/my-empty.sql.gz"
+gzip -dc "$BK/pg.sql.gz" | sed '/^-- PostgreSQL database dump complete/,$d' > "$BK/pg-cut.sql"
 
 if [ "${E2E_SKIP_MONGO:-}" != 1 ]; then
   wait_for 90 docker exec "${PREFIX}-mg" mongosh -u r -p p --quiet --eval 'db.adminCommand("ping")' || fail "source mongo not ready"
@@ -182,6 +189,31 @@ targets:
       - {name: items, sql: "SELECT count(*) FROM items", expect_equal: 3}
       - {name: skus, sql: "SELECT GROUP_CONCAT(sku ORDER BY sku) FROM items", expect_string: "a,b,c"}
       - {name: fresh, sql: "SELECT UTC_TIMESTAMP()", max_rpo: 1h}
+      - {name: view with foreign definer, sql: "SELECT n FROM nested", expect_equal: 3}
+  - name: mysql-databases
+    engine: mysql
+    path: $BK/my-databases.sql
+    auto_schema_check: true
+    schema_baseline: [items, zones]
+    checks:
+      - {name: items, sql: "SELECT count(*) FROM items", expect_equal: 3}
+      - {name: view with foreign definer, sql: "SELECT n FROM nested", expect_equal: 3}
+  - name: mysql-all-databases
+    engine: mysql
+    path: $BK/my-all.sql
+    database: shop
+    checks: [{name: view with foreign definer, sql: "SELECT n FROM nested", expect_equal: 3}]
+  - name: mysql-cut-trap
+    engine: mysql
+    path: $BK/my-cut.sql
+    checks: [{name: items, sql: "SELECT count(*) FROM items", expect_equal: 3}]
+  - name: mysql-empty-trap
+    engine: mysql
+    path: $BK/my-empty.sql.gz
+  - name: pg-cut-trap
+    engine: postgres
+    path: $BK/pg-cut.sql
+    checks: [{name: users, sql: "SELECT count(*) FROM users", expect_equal: 500}]
   - name: redis
     engine: redis
     path: $BK/redis.rdb
@@ -225,14 +257,16 @@ LAZARUS_API_KEY=alice-e2e LAZARUS_GPG_PASSPHRASE=pass LAZARUS_AGE_KEY_FILE="$WOR
   "$WORK/lazarus" --config "$WORK/lazarus.yml" --json >"$WORK/results.json" 2>"$WORK/run.err"
 code=$?
 set -e
-[ "$code" = 1 ] || { cat "$WORK/run.err"; fail "exit code $code, want 1 (exactly the trap target fails)"; }
+[ "$code" = 1 ] || { cat "$WORK/run.err"; fail "exit code $code, want 1 (only the trap targets fail)"; }
 python3 - "$WORK/results.json" <<'PY' || fail "drill verdicts"
 import json, sys
 res = {r["target"]: r for r in json.load(open(sys.argv[1]))}
-bad = [n for n, r in res.items() if r["passed"] != (n != "pg-schema-only-trap")]
+bad = [n for n, r in res.items() if r["passed"] == n.endswith("-trap")]
 for n in bad:
     print(f"  unexpected verdict: {n} passed={res[n]['passed']} err={res[n].get('error')}")
 assert not bad
+for n in ("mysql-cut-trap", "mysql-empty-trap", "pg-cut-trap"):
+    assert res[n]["stage"] == "restore", f"{n} failed at {res[n]['stage']}: {res[n].get('error')}"
 assert res["sqlite-chaos"].get("fallback_used"), "chaos target should pass via fallback"
 print(f"  {len(res)} targets, verdicts as expected")
 PY

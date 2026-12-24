@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -102,6 +103,9 @@ type Result struct {
 	// IncrementalPatchesSkipped are matches older than the base backup, whose
 	// changes the base already contains.
 	IncrementalPatchesSkipped []string
+
+	// Warnings are weaknesses of the drill itself that a pass would hide.
+	Warnings []string
 
 	// VerifiedAt is set by `lazarus export`, whose results come from an
 	// earlier run. Zero means the result is from this run.
@@ -291,6 +295,10 @@ func runWithSchemaBaseline(ctx context.Context, target config.Target, baseline i
 		}
 	}
 
+	if len(target.Checks) == 0 && !target.AutoSchemaCheck {
+		result.Warnings = append(result.Warnings, "no checks configured: this only proves the backup restores and isn't empty, not that its data is complete")
+	}
+
 	// 3. Locate
 	reportStage(StageLocate)
 	allFiles, err := backup.LocateAll(target.Path)
@@ -302,6 +310,7 @@ func runWithSchemaBaseline(ctx context.Context, target config.Target, baseline i
 	primaryBackupPath = file.Path
 	result.Backup = file
 
+	targetWarnings := slices.Clone(result.Warnings) // each attempt adds its own
 	var primaryErr error
 	var primaryStage Stage
 
@@ -367,7 +376,7 @@ func runWithSchemaBaseline(ctx context.Context, target config.Target, baseline i
 			break
 		}
 		fallbackFile := allFiles[i]
-		fbResult := Result{Target: target.Name, Tags: target.Tags, SLARTO: target.SLARTO, Backup: fallbackFile}
+		fbResult := Result{Target: target.Name, Tags: target.Tags, SLARTO: target.SLARTO, Backup: fallbackFile, Warnings: slices.Clone(targetWarnings)}
 		fbKeep := keepOnFailure && i == lastIdx
 		fbErr, _ := executeSingleDrill(ctx, target, fallbackFile, baseline, hasBaseline, schemaBaseline, fbKeep, gpgPassphrase, &fbResult, onProgress)
 		if fbErr == nil {
@@ -382,6 +391,7 @@ func runWithSchemaBaseline(ctx context.Context, target config.Target, baseline i
 			result.RestoreDuration = fbResult.RestoreDuration
 			result.Checks = fbResult.Checks
 			result.SchemaDrift = fbResult.SchemaDrift
+			result.Warnings = fbResult.Warnings
 			result.PeakMemoryBytes = fbResult.PeakMemoryBytes
 			result.DiskFootprintBytes = fbResult.DiskFootprintBytes
 			result.IncrementalPatchesApplied = fbResult.IncrementalPatchesApplied
@@ -485,6 +495,11 @@ func executeSingleDrill(
 		if err := sqlitecheck.IntegrityCheck(ctx, path); err != nil {
 			return err, StageRestore
 		}
+		if out, err := sqlitecheck.QueryReadOnly(ctx, path, "SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"); err != nil {
+			return fmt.Errorf("inspect restored data: %w", err), StageRestore
+		} else if strings.TrimSpace(out) == "0" {
+			return restore.ErrEmpty, StageRestore
+		}
 
 		if err := applyIncrementalPatches(ctx, target, file, nil, path, gpgPassphrase, result); err != nil {
 			return err, StageRestore
@@ -541,6 +556,10 @@ func executeSingleDrill(
 			sb.Stop()
 		}()
 
+		if _, err := selectDatabase(ctx, sb, target, &restoreStarted); err != nil {
+			return err, StageRestore
+		}
+
 		if err := applyIncrementalPatches(ctx, target, file, sb, "", gpgPassphrase, result); err != nil {
 			return err, StageRestore
 		}
@@ -589,6 +608,17 @@ func executeSingleDrill(
 		if _, err := restore.RunWithOptions(ctx, sb, target.Engine, file, restoreOpts); err != nil {
 			return err, StageRestore
 		}
+		dbHint, err := selectDatabase(ctx, sb, target, &restoreStarted)
+		if err != nil {
+			return err, StageRestore
+		}
+		if dbHint != "" {
+			if target.AutoSchemaCheck {
+				// It would inspect the sandbox's own, empty database and pass.
+				return fmt.Errorf("auto_schema_check needs one database: %s", dbHint), StageSchema
+			}
+			result.Warnings = append(result.Warnings, dbHint)
+		}
 
 		if err := applyIncrementalPatches(ctx, target, file, sb, "", gpgPassphrase, result); err != nil {
 			return err, StageRestore
@@ -600,11 +630,17 @@ func executeSingleDrill(
 			result.DiskFootprintBytes = fp.DiskFootprintBytes
 		}
 		runChecks = func(ctx context.Context) []check.Result {
-			return check.RunAll(ctx, sb, target.Engine, target.Checks)
+			results := check.RunAll(ctx, sb, target.Engine, target.Checks)
+			for i := range results {
+				if results[i].Err != nil && dbHint != "" {
+					results[i].Reason += " (" + dbHint + ")"
+				}
+			}
+			return results
 		}
 		inspectSchema = func(ctx context.Context) ([]schema.TableInfo, error) {
 			return schema.Inspect(ctx, target.Engine, func(ctx context.Context, q string) (string, error) {
-				return querySandbox(ctx, sb, target.Engine, q)
+				return check.Query(ctx, sb, target.Engine, q)
 			})
 		}
 	}
@@ -673,49 +709,6 @@ func executeSingleDrill(
 	}
 
 	return nil, StageDone
-}
-
-func querySandbox(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, q string) (string, error) {
-	var env []string
-	var args []string
-	switch engine {
-	case config.EnginePostgres:
-		args = []string{
-			"psql",
-			"--username", sandbox.User(),
-			"--dbname", sandbox.DBName(),
-			"--tuples-only", "--no-align",
-			"--set", "ON_ERROR_STOP=1",
-			"--command", q,
-		}
-	case config.EngineMySQL:
-		env = []string{"MYSQL_PWD=" + sandbox.Password()}
-		args = []string{
-			"mysql",
-			"--user=root",
-			"--default-character-set=utf8mb4",
-			"--skip-column-names", "--batch",
-			"--execute=" + q,
-			sandbox.DBName(),
-		}
-	case config.EngineMongoDB:
-		evalCode := fmt.Sprintf("db = db.getSiblingDB('%s'); print(%s)", sandbox.DBName(), q)
-		args = []string{
-			"mongosh",
-			"--username", sandbox.User(),
-			"--password=" + sandbox.Password(),
-			"--authenticationDatabase", "admin",
-			"--quiet",
-			"--eval", evalCode,
-		}
-	default:
-		return "", fmt.Errorf("unsupported engine for schema inspection: %s", engine)
-	}
-	out, _, err := sb.ExecOutput(ctx, "", env, args...)
-	if engine == config.EngineMySQL {
-		out = check.StripMySQLPasswordWarning(out)
-	}
-	return out, err
 }
 
 var sensitiveEnvVars = map[string]bool{
@@ -795,7 +788,7 @@ func debugHint(sb *sandbox.Sandbox) string {
 	switch sb.Engine {
 	case config.EngineMySQL:
 		return fmt.Sprintf("docker exec -it %s mysql --default-character-set=utf8mb4 --user=root --password=%s %s",
-			sb.Name, sandbox.Password(), sandbox.DBName())
+			sb.Name, sandbox.Password(), shellQuote("--database="+sb.Database()))
 	case config.EngineRedis:
 		return fmt.Sprintf("docker exec -it %s redis-cli", sb.Name)
 	case config.EngineMongoDB:
@@ -803,8 +796,27 @@ func debugHint(sb *sandbox.Sandbox) string {
 			sb.Name, sandbox.User(), sandbox.Password())
 	default: // Postgres
 		return fmt.Sprintf("docker exec -it %s psql --username %s --dbname %s",
-			sb.Name, sandbox.User(), sandbox.DBName())
+			sb.Name, sandbox.User(), shellQuote(pgDatabaseArg(sb.Database())))
 	}
+}
+
+// pgDatabaseArg keeps the common case readable: only unusual names need
+// sandbox.PostgresConn's quoting.
+func pgDatabaseArg(name string) string {
+	if strings.ContainsAny(name, "=:/") {
+		return sandbox.PostgresConn(name)
+	}
+	return name
+}
+
+// shellQuote leaves plain words alone so hints stay readable.
+func shellQuote(s string) string {
+	if !strings.ContainsFunc(s, func(r rune) bool {
+		return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-=./:", r)
+	}) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // exceedsRTO reports whether a restore blew through its configured time budget.
@@ -923,6 +935,7 @@ func runRecord(r Result) state.RunRecord {
 		Stage:      string(r.Stage),
 		Error:      errString(r.Err),
 		DurationMs: r.Duration.Milliseconds(),
+		Warnings:   r.Warnings,
 		RestoreMs:  r.RestoreDuration.Milliseconds(),
 	}
 	if r.Backup != nil {
@@ -1015,6 +1028,14 @@ func isTerminal(f *os.File) bool {
 		return false
 	}
 	return (stat.Mode() & os.ModeCharDevice) != 0
+}
+
+// selectDatabase wraps restore.SelectDatabase, moving started forward so the
+// inspection doesn't count towards the restore time.
+func selectDatabase(ctx context.Context, sb *sandbox.Sandbox, target config.Target, started *time.Time) (string, error) {
+	began := time.Now()
+	defer func() { *started = started.Add(time.Since(began)) }()
+	return restore.SelectDatabase(ctx, sb, target.Engine, target.Database)
 }
 
 func applyIncrementalPatches(

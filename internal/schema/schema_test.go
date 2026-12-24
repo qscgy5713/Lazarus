@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"lazarus/internal/config"
@@ -67,5 +68,24 @@ func TestInspectQuery(t *testing.T) {
 	}
 	if len(tables) != 2 {
 		t.Fatalf("Inspect() returned %d tables, want 2", len(tables))
+	}
+}
+
+// table_rows often still reads 0 right after a restore.
+func TestInspectConfirmsEmptyMySQLTables(t *testing.T) {
+	tables, err := Inspect(context.Background(), config.EngineMySQL, func(_ context.Context, q string) (string, error) {
+		if strings.Contains(q, "information_schema") {
+			return "big\t900\nreally_empty\t0\nstale`x\t0\n", nil
+		}
+		if strings.Contains(q, "`big`") || !strings.Contains(q, "`stale``x`") {
+			t.Errorf("unexpected query %s", q)
+		}
+		return "1\t0\n2\t1\n", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tables[0].RowCount != 900 || tables[1].RowCount != 0 || tables[2].RowCount != 1 {
+		t.Errorf("tables = %+v", tables)
 	}
 }

@@ -42,9 +42,10 @@ const (
 
 // Sandbox is a running throwaway database container.
 type Sandbox struct {
-	mu     sync.RWMutex
-	Name   string
-	Engine config.Engine
+	mu       sync.RWMutex
+	Name     string
+	Engine   config.Engine
+	database string // see SetDatabase
 }
 
 // ContainerName returns the running container's name safely under the lock.
@@ -451,6 +452,33 @@ func (s *Sandbox) ping(ctx context.Context) error {
 
 // DBName is the database a backup gets restored into.
 func DBName() string { return dbName }
+
+// Database is the database that checks run against: DBName unless the backup
+// restored into one of its own (see SetDatabase).
+func (s *Sandbox) Database() string {
+	if s == nil {
+		return dbName
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.database == "" {
+		return dbName
+	}
+	return s.database
+}
+
+func (s *Sandbox) SetDatabase(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.database = name
+}
+
+// PostgresConn returns the --dbname argument for a database. libpq parses a
+// bare name containing "=" or "://" as connection settings, and the name can
+// come from the backup, so it is always passed quoted.
+func PostgresConn(database string) string {
+	return "dbname='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(database) + "'"
+}
 
 // User is the database user used inside the sandbox.
 func User() string { return dbUser }

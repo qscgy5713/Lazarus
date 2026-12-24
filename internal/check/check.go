@@ -7,6 +7,7 @@ package check
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -29,6 +30,7 @@ type Result struct {
 	RPOLag       time.Duration // computed data lag if MaxRPO check
 	IsRPOCheck   bool
 	RawTimestamp string
+	Detail       string // what a text check found; see Summary
 }
 
 // RunAll executes every check against the sandbox, in order.
@@ -43,40 +45,68 @@ func RunAll(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, chec
 func run(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, c config.Check) Result {
 	result := Result{Name: c.Name, SQL: c.SQL}
 
-	raw, err := query(ctx, sb, engine, c.SQL)
+	raw, err := Query(ctx, sb, engine, c.SQL)
 	if err != nil {
 		result.Err = err
 		result.Reason = err.Error()
 		return result
 	}
 
-	if c.MaxRPO > 0 {
-		result.IsRPOCheck = true
-		result.RawTimestamp = strings.TrimSpace(raw)
-		result.Passed, result.RPOLag, result.Reason = EvaluateRPO(raw, c)
-		return result
-	}
-
-	if c.ExpectString != nil {
-		result.Passed, result.Reason = evaluateString(raw, c)
-		return result
-	}
-
-	if c.Pattern != "" || c.NotPattern != "" {
-		result.Passed, result.Reason = evaluatePattern(raw, c)
-		return result
-	}
-
-	value, err := parseScalar(raw)
-	if err != nil {
-		result.Err = err
-		result.Reason = err.Error()
-		return result
-	}
-	result.Value = value
-
-	result.Passed, result.Reason = evaluate(value, c)
+	result.Judge(raw, c)
 	return result
+}
+
+// Judge evaluates a query's raw output against c. sqlitecheck, which queries a
+// file directly instead of a sandbox, shares it.
+func (r *Result) Judge(raw string, c config.Check) {
+	switch {
+	case c.MaxRPO > 0:
+		r.IsRPOCheck = true
+		r.RawTimestamp = strings.TrimSpace(raw)
+		r.Passed, r.RPOLag, r.Reason = EvaluateRPO(raw, c)
+	case c.ExpectString != nil:
+		r.Detail = "= " + displayText(raw)
+		r.Passed, r.Reason = evaluateString(raw, c)
+	case c.NotPattern != "":
+		// The output may be the very data this check exists to keep private.
+		r.Detail = "no prohibited match"
+		r.Passed, r.Reason = evaluatePattern(raw, c)
+	case c.Pattern != "":
+		r.Detail = "= " + displayText(raw)
+		r.Passed, r.Reason = evaluatePattern(raw, c)
+	default:
+		value, err := parseScalar(raw)
+		if err != nil {
+			r.Err = err
+			r.Reason = err.Error()
+			return
+		}
+		r.Value = value
+		r.Passed, r.Reason = evaluate(value, c)
+	}
+}
+
+// Summary describes what a passing check found, e.g. "= 42" or "lag 5m0s".
+func (r Result) Summary() string {
+	switch {
+	case r.IsRPOCheck:
+		return "lag " + r.RPOLag.Round(time.Second).String()
+	case r.Detail != "":
+		return r.Detail
+	default:
+		return fmt.Sprintf("= %d", r.Value)
+	}
+}
+
+const maxDisplayRunes = 80
+
+// displayText quotes a query's output for reports, cut to a readable length.
+func displayText(raw string) string {
+	runes := []rune(strings.TrimSpace(raw))
+	if len(runes) <= maxDisplayRunes {
+		return strconv.Quote(string(runes))
+	}
+	return fmt.Sprintf("%q... (%d characters)", string(runes[:maxDisplayRunes]), len(runes))
 }
 
 func evaluateString(raw string, c config.Check) (bool, string) {
@@ -87,22 +117,8 @@ func evaluateString(raw string, c config.Check) (bool, string) {
 	if trimmed == *c.ExpectString {
 		return true, ""
 	}
-	return false, fmt.Sprintf("got %q, want exactly %q", trimmed, *c.ExpectString)
+	return false, fmt.Sprintf("got %s, want exactly %q", displayText(trimmed), *c.ExpectString)
 }
-
-// Evaluate is the same pass/fail comparison run() uses, exported so a
-// verification path that doesn't run checks through a sandbox (sqlitecheck,
-// which queries a file directly) can still share the exact same logic.
-func Evaluate(value int64, c config.Check) (bool, string) { return evaluate(value, c) }
-
-// EvaluatePattern is exported for sqlitecheck to evaluate pattern expectations.
-func EvaluatePattern(raw string, c config.Check) (bool, string) { return evaluatePattern(raw, c) }
-
-// EvaluateString is exported for sqlitecheck to evaluate exact string expectations.
-func EvaluateString(raw string, c config.Check) (bool, string) { return evaluateString(raw, c) }
-
-// ParseScalar is exported for the same reason as Evaluate.
-func ParseScalar(raw string) (int64, error) { return parseScalar(raw) }
 
 func evaluatePattern(raw string, c config.Check) (bool, string) {
 	trimmed := strings.TrimSpace(raw)
@@ -112,7 +128,11 @@ func evaluatePattern(raw string, c config.Check) (bool, string) {
 			return false, fmt.Sprintf("invalid regex %q: %v", c.Pattern, err)
 		}
 		if !re.MatchString(trimmed) {
-			return false, fmt.Sprintf("output %q did not match expected pattern %q", trimmed, c.Pattern)
+			shown := " " + displayText(trimmed)
+			if c.NotPattern != "" {
+				shown = ""
+			}
+			return false, fmt.Sprintf("output%s did not match expected pattern %q", shown, c.Pattern)
 		}
 	}
 	if c.NotPattern != "" {
@@ -121,7 +141,7 @@ func evaluatePattern(raw string, c config.Check) (bool, string) {
 			return false, fmt.Sprintf("invalid regex %q: %v", c.NotPattern, err)
 		}
 		if re.MatchString(trimmed) {
-			return false, fmt.Sprintf("output %q matched prohibited pattern %q (sanitization failed)", trimmed, c.NotPattern)
+			return false, fmt.Sprintf("output matched prohibited pattern %q (sanitization failed; the output is not shown)", c.NotPattern)
 		}
 	}
 	return true, ""
@@ -187,7 +207,8 @@ func splitRedisArgs(cmd string) ([]string, error) {
 	return args, nil
 }
 
-func query(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, sql string) (string, error) {
+// Query runs one query against the sandbox and returns its raw output.
+func Query(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, sql string) (string, error) {
 	var env []string
 	var args []string
 	switch engine {
@@ -195,7 +216,7 @@ func query(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, sql s
 		args = []string{
 			"psql",
 			"--username", sandbox.User(),
-			"--dbname", sandbox.DBName(),
+			"--dbname", sandbox.PostgresConn(sb.Database()),
 			"--tuples-only", "--no-align",
 			"--set", "ON_ERROR_STOP=1",
 			"--command", sql,
@@ -210,7 +231,7 @@ func query(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, sql s
 			"--default-character-set=utf8mb4",
 			"--skip-column-names", "--batch",
 			"--execute=" + sql,
-			sandbox.DBName(),
+			"--database=" + sb.Database(),
 		}
 	case config.EngineRedis:
 		parts, err := splitRedisArgs(sql)
@@ -226,7 +247,11 @@ func query(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, sql s
 		args = append([]string{"redis-cli", "--raw"}, parts...)
 	case config.EngineMongoDB:
 		expr := strings.TrimRight(strings.TrimSpace(sql), "; \t\r\n")
-		evalCode := fmt.Sprintf("db = db.getSiblingDB('%s'); print(%s)", sandbox.DBName(), expr)
+		dbLiteral, err := json.Marshal(sb.Database())
+		if err != nil {
+			return "", err
+		}
+		evalCode := fmt.Sprintf("db = db.getSiblingDB(%s); print(%s)", dbLiteral, expr)
 		args = []string{
 			"mongosh",
 			"--username", sandbox.User(),

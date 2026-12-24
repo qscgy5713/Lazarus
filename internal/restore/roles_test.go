@@ -157,3 +157,10 @@ ALTER TABLE x OWNER TO copy_data_role;
 		}
 	}
 }
+
+func TestScanRolesSkipsRolesTheDumpCreates(t *testing.T) {
+	dump := "CREATE ROLE app;\nCREATE ROLE \"Other App\";\nALTER TABLE a OWNER TO app;\nALTER TABLE b OWNER TO \"Other App\";\nALTER TABLE c OWNER TO missing;\n"
+	if got := scanRoles(strings.NewReader(dump)); len(got) != 1 || got[0] != "missing" {
+		t.Errorf("scanRoles = %q, want only missing", got)
+	}
+}

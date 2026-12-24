@@ -424,16 +424,18 @@ func HTML(w io.Writer, results []verify.Result, reportTitle string) error {
 `, remClass, html.EscapeString(r.Remediation.Command), remStatus, r.Remediation.Duration.Round(time.Millisecond))
 		}
 
+		for _, warning := range r.Warnings {
+			fmt.Fprintf(w, `        <div class="alert-box alert-warn">%s</div>
+`, html.EscapeString(warning))
+		}
+
 		if len(r.Checks) > 0 {
 			fmt.Fprintf(w, `        <div style="margin-top: 12px;">
           <h4 style="font-size: 11px; text-transform: uppercase; color: #64748b; margin-bottom: 6px;">Data Assertions</h4>
 `)
 			for _, c := range r.Checks {
 				resCol := "#34d399"
-				resLabel := fmt.Sprintf("✓ OK (= %d)", c.Value)
-				if c.IsRPOCheck {
-					resLabel = fmt.Sprintf("✓ OK (lag %s)", c.RPOLag.Round(time.Second))
-				}
+				resLabel := fmt.Sprintf("✓ OK (%s)", c.Summary())
 				if !c.Passed {
 					resCol = "#fb7185"
 					resLabel = fmt.Sprintf("✗ FAIL: %s", c.Reason)

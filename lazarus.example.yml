@@ -190,6 +190,11 @@ targets:
     # incremental_patches:
     #   - /backups/postgres/diff-*.sql.gz
 
+    # Database to run checks against, for dumps with their own CREATE DATABASE
+    # (e.g. mysqldump --databases). Found automatically unless the backup holds
+    # several databases.
+    # database: shop
+
     # Modern Age Cryptographic Envelope:
     # Strongly prefer passing keys via LAZARUS_AGE_KEY_FILE or LAZARUS_AGE_IDENTITY
     # env vars rather than committing private keys into YAML.

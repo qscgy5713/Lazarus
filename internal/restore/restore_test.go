@@ -14,7 +14,7 @@ import (
 )
 
 func TestRestoreCommandPostgresPlainSQLStopsOnError(t *testing.T) {
-	args, err := restoreCommand(config.EnginePostgres, &backup.File{Format: backup.FormatPlainSQL})
+	args, err := restoreCommand(config.EnginePostgres, &backup.File{Format: backup.FormatPlainSQL}, "db")
 	if err != nil {
 		t.Fatalf("restoreCommand() error = %v", err)
 	}
@@ -36,7 +36,7 @@ func TestRestoreCommandPostgresPlainSQLStopsOnError(t *testing.T) {
 }
 
 func TestRestoreCommandPostgresCustomFormatUsesPgRestore(t *testing.T) {
-	args, err := restoreCommand(config.EnginePostgres, &backup.File{Format: backup.FormatPostgresCustom})
+	args, err := restoreCommand(config.EnginePostgres, &backup.File{Format: backup.FormatPostgresCustom}, "db")
 	if err != nil {
 		t.Fatalf("restoreCommand() error = %v", err)
 	}
@@ -56,7 +56,7 @@ func TestRestoreCommandPostgresCustomFormatUsesPgRestore(t *testing.T) {
 }
 
 func TestRestoreCommandMySQL(t *testing.T) {
-	args, err := restoreCommand(config.EngineMySQL, &backup.File{Format: backup.FormatPlainSQL})
+	args, err := restoreCommand(config.EngineMySQL, &backup.File{Format: backup.FormatPlainSQL}, "db")
 	if err != nil {
 		t.Fatalf("restoreCommand() error = %v", err)
 	}
@@ -66,7 +66,7 @@ func TestRestoreCommandMySQL(t *testing.T) {
 }
 
 func TestRestoreCommandMongoDB(t *testing.T) {
-	args, err := restoreCommand(config.EngineMongoDB, &backup.File{Format: backup.FormatMongoArchive})
+	args, err := restoreCommand(config.EngineMongoDB, &backup.File{Format: backup.FormatMongoArchive}, "db")
 	if err != nil {
 		t.Fatalf("restoreCommand() error = %v", err)
 	}
@@ -76,7 +76,7 @@ func TestRestoreCommandMongoDB(t *testing.T) {
 }
 
 func TestRestoreCommandUnsupportedEngine(t *testing.T) {
-	if _, err := restoreCommand(config.Engine("couchdb"), &backup.File{}); err == nil {
+	if _, err := restoreCommand(config.Engine("couchdb"), &backup.File{}, "db"); err == nil {
 		t.Fatal("restoreCommand() error = nil, want an error for an unsupported engine")
 	}
 }

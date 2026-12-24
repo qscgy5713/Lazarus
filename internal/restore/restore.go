@@ -93,20 +93,9 @@ func RunWithOptions(ctx context.Context, sb *sandbox.Sandbox, engine config.Engi
 		}
 	}
 
-	// Plain-SQL Postgres dumps reference the roles that owned the original
-	// database; create them first so a missing role doesn't fail a backup
-	// that's actually fine. pg_restore handles this itself via --no-owner.
-	if engine == config.EnginePostgres && workFile.Format == backup.FormatPlainSQL {
-		scanReader, scanCloser, err := open(ctx, workFile, opts)
-		if err != nil {
-			return "", err
-		}
-		roles := scanRoles(scanReader)
-		scanCloser()
-
-		if err := ensureRoles(ctx, sb, engine, roles); err != nil {
-			return "", err
-		}
+	trailer, err := ensureAccounts(ctx, sb, engine, workFile, opts)
+	if err != nil {
+		return "", err
 	}
 
 	reader, closer, err := open(ctx, workFile, opts)
@@ -115,12 +104,14 @@ func RunWithOptions(ctx context.Context, sb *sandbox.Sandbox, engine config.Engi
 	}
 	defer closer()
 
-	args, err := restoreCommand(engine, workFile)
+	args, err := restoreCommand(engine, workFile, sb.Database())
 	if err != nil {
 		return "", err
 	}
 
-	stdout, stderr, err := execRestoreStream(ctx, sb, engine, reader, args)
+	scanner := &dumpScanner{}
+	dump := io.TeeReader(reader, scanner)
+	stdout, stderr, err := execRestoreStream(ctx, sb, engine, io.MultiReader(dump, strings.NewReader(trailer)), args)
 	output := combineTrimmed(stdout, stderr)
 	if err != nil {
 		return output, fmt.Errorf("restore failed: %w: %s", err, output)
@@ -134,6 +125,11 @@ func RunWithOptions(ctx context.Context, sb *sandbox.Sandbox, engine config.Engi
 	}
 	if problem := findErrorLine(checkText); problem != "" {
 		return output, fmt.Errorf("restore reported errors: %s", problem)
+	}
+	if workFile.Format == backup.FormatPlainSQL {
+		if err := scanner.finish(dump); err != nil {
+			return output, err
+		}
 	}
 
 	return output, nil
@@ -169,16 +165,9 @@ func ApplyPatch(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, 
 		}
 	}
 
-	if engine == config.EnginePostgres && workFile.Format == backup.FormatPlainSQL {
-		scanReader, scanCloser, err := open(ctx, workFile, opts)
-		if err != nil {
-			return "", fmt.Errorf("open incremental patch %s: %w", filepath.Base(patchFile.Path), err)
-		}
-		roles := scanRoles(scanReader)
-		scanCloser()
-		if err := ensureRoles(ctx, sb, engine, roles); err != nil {
-			return "", err
-		}
+	trailer, err := ensureAccounts(ctx, sb, engine, workFile, opts)
+	if err != nil {
+		return "", fmt.Errorf("incremental patch %s: %w", filepath.Base(patchFile.Path), err)
 	}
 
 	reader, closer, err := open(ctx, workFile, opts)
@@ -187,12 +176,14 @@ func ApplyPatch(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, 
 	}
 	defer closer()
 
-	args, err := restoreCommand(engine, workFile)
+	args, err := restoreCommand(engine, workFile, sb.Database())
 	if err != nil {
 		return "", fmt.Errorf("incremental patch replay not supported for %s: %w", engine, err)
 	}
 
-	stdout, stderr, err := execRestoreStream(ctx, sb, engine, reader, args)
+	scanner := &dumpScanner{}
+	dump := io.TeeReader(reader, scanner)
+	stdout, stderr, err := execRestoreStream(ctx, sb, engine, io.MultiReader(dump, strings.NewReader(trailer)), args)
 	output := combineTrimmed(stdout, stderr)
 	if err != nil {
 		return output, fmt.Errorf("incremental patch replay failed: %w: %s", err, output)
@@ -204,7 +195,35 @@ func ApplyPatch(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, 
 	if problem := findErrorLine(checkText); problem != "" {
 		return output, fmt.Errorf("incremental patch reported errors: %s", problem)
 	}
+	if workFile.Format == backup.FormatPlainSQL {
+		if err := scanner.finish(dump); err != nil {
+			return output, err
+		}
+	}
 	return output, nil
+}
+
+// ensureAccounts creates the accounts a plain-SQL dump refers to but doesn't
+// contain, so a missing role or definer doesn't fail a backup that's actually
+// fine. pg_restore handles this itself via --no-owner. trailer is SQL to run in
+// the same session right after the dump.
+func ensureAccounts(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, file *backup.File, opts Options) (trailer string, err error) {
+	if file.Format != backup.FormatPlainSQL || (engine != config.EnginePostgres && engine != config.EngineMySQL) {
+		return "", nil
+	}
+	reader, closer, err := open(ctx, file, opts)
+	if err != nil {
+		return "", err
+	}
+	defer closer()
+	if engine == config.EnginePostgres {
+		return "", ensureRoles(ctx, sb, engine, scanRoles(reader))
+	}
+	accounts, flushes := scanDefiners(reader)
+	if flushes {
+		trailer = restoreRootSQL()
+	}
+	return trailer, ensureDefiners(ctx, sb, accounts)
 }
 
 func execRestoreStream(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, reader io.Reader, args []string) (string, string, error) {
@@ -282,14 +301,14 @@ func open(ctx context.Context, file *backup.File, opts Options) (io.Reader, func
 	return decomp, cleanupAll, nil
 }
 
-func restoreCommand(engine config.Engine, file *backup.File) ([]string, error) {
+func restoreCommand(engine config.Engine, file *backup.File, database string) ([]string, error) {
 	switch engine {
 	case config.EnginePostgres:
 		if file.Format == backup.FormatPostgresCustom {
 			return []string{
 				"pg_restore",
 				"--username", sandbox.User(),
-				"--dbname", sandbox.DBName(),
+				"--dbname", sandbox.PostgresConn(database),
 				"--no-owner", "--no-privileges",
 				"--exit-on-error",
 			}, nil
@@ -297,7 +316,7 @@ func restoreCommand(engine config.Engine, file *backup.File) ([]string, error) {
 		return []string{
 			"psql",
 			"--username", sandbox.User(),
-			"--dbname", sandbox.DBName(),
+			"--dbname", sandbox.PostgresConn(database),
 			// Without this psql shrugs off failing statements and still
 			// exits 0, which would make a corrupt dump look restorable.
 			"--set", "ON_ERROR_STOP=1",
@@ -311,7 +330,7 @@ func restoreCommand(engine config.Engine, file *backup.File) ([]string, error) {
 			// mysqldump writes utf8mb4 unless told otherwise; a dump without its
 			// own SET NAMES would be mangled by the client's latin1 default.
 			"--default-character-set=utf8mb4",
-			sandbox.DBName(),
+			"--database=" + database,
 		}, nil
 
 	case config.EngineRedis:

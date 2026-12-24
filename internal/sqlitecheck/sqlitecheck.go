@@ -216,32 +216,7 @@ func runCheck(ctx context.Context, path string, c config.Check) check.Result {
 		return result
 	}
 
-	if c.MaxRPO > 0 {
-		result.IsRPOCheck = true
-		result.RawTimestamp = strings.TrimSpace(raw)
-		result.Passed, result.RPOLag, result.Reason = check.EvaluateRPO(raw, c)
-		return result
-	}
-
-	if c.ExpectString != nil {
-		result.Passed, result.Reason = check.EvaluateString(raw, c)
-		return result
-	}
-
-	if c.Pattern != "" || c.NotPattern != "" {
-		result.Passed, result.Reason = check.EvaluatePattern(raw, c)
-		return result
-	}
-
-	value, err := check.ParseScalar(raw)
-	if err != nil {
-		result.Err = err
-		result.Reason = err.Error()
-		return result
-	}
-	result.Value = value
-
-	result.Passed, result.Reason = check.Evaluate(value, c)
+	result.Judge(raw, c)
 	return result
 }
 

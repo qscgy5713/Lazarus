@@ -1,5 +1,21 @@
 # 工作日誌 (Worklog)
 
+## 2026-12-24 - 壞備份誤判與顯示問題修正
+
+### 做什麼 (What)
+- 被截斷的 SQL dump（有檔頭、缺結尾標記）判定還原失敗；支援 mysqldump、mariadb-dump、pg_dump、pg_dumpall，增量補丁也會檢查。
+- 還原後沒有任何資料時判定失敗（五種引擎）；沒有設定 checks 時在報告提醒。
+- 新增 `database` 設定；備份只有一個資料庫時自動選用，多個時在錯誤訊息提示。
+- MySQL 還原前先補建 `DEFINER` 帳號，否則 view 疊 view 的備份連還原都會失敗。
+- `pg_dumpall` 備份自己會建立的角色不再預先建立，避免 `role already exists`。
+- `auto_schema_check` 不再把剛還原的 MySQL 資料表誤判為空表（`table_rows` 是估計值，為 0 時改為實際查詢）。
+- 備份含多個資料庫又未指定 `database` 時會提醒；同時開啟 `auto_schema_check` 則判定失敗，避免檢查 0 張表卻通過。
+- `mysqldump --flush-privileges` 還原後恢復沙盒的 root 密碼，避免後續檢查連不上。
+- 文字檢查顯示實際內容（最多 80 字）；`expect_not_pattern` 一律不顯示查到的內容。JSON、HTML、Control Plane 同步修正。
+
+### 重構
+- `check.Query` 與 `check.Result.Judge` 取代 `verify`、`sqlitecheck` 內重複的查詢與判斷。
+
 ## 2026-12-24（三次 CR）- 全專案 CR 的 23 項問題修正
 
 ### 做什麼 (What)

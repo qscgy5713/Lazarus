@@ -230,7 +230,7 @@ targets:
 - `expect_max`：最多多少
 - `expect_equal`：剛好等於多少
 - `expect_pattern`：**正向正則表達式斷言**，文字結果必須匹配正則模式（例如版本格式驗證 `^v?\d+\.\d+\.\d+`）
-- `expect_not_pattern`：**資料脫敏防洩漏斷言**，結果**絕對不可匹配**正則模式（例如檢查測試/匯出備份中的個資欄位是否確實已遮罩，若洩漏未脫敏 Email `[a-zA-Z0-9._%+-]+@gmail\.com` 則判定演練失敗）
+- `expect_not_pattern`：**資料脫敏防洩漏斷言**，結果**絕對不可匹配**正則模式（例如檢查測試/匯出備份中的個資欄位是否確實已遮罩，若洩漏未脫敏 Email `[a-zA-Z0-9._%+-]+@gmail\.com` 則判定演練失敗）。報告不會顯示查到的內容，避免個資外流
 - `max_rpo`（或 `max_lag`）：**RPO 資料復原點延遲檢驗**，查詢回傳資料庫內最新時間戳（支援 ISO8601、RFC3339、SQL Datetime、Unix Timestamp），若與目前時間落後差距（Data Lag）超過此設定值（例如 `1h`、`24h`）則判定違反 RPO SLA。沒有時區資訊的值（例如 MySQL `DATETIME`）預設當成 UTC；資料庫存的是當地時間時，請在 target（或個別 check）設定 `timezone: Asia/Taipei`，否則延遲會少算或多算幾個小時。
 
 ```yaml
@@ -251,6 +251,29 @@ checks:
     max_rpo: 1h   # 若資料落後超過 1 小時即判定 RPO 違約
     timezone: Asia/Taipei   # created_at 存當地時間時才需要；也可以設在 target 層級
 ```
+
+### 不完整或空的備份
+
+有些壞備份可以毫無錯誤地還原，所以還原後會再檢查兩件事，不通過就判定失敗（`[restore]` 階段）：
+
+- **備份被截斷**：檔頭是 `mysqldump`、`mariadb-dump`、`pg_dump` 或 `pg_dumpall` 產生的，結尾卻沒有對應的完成標記（例如 `-- Dump completed`）。沒有檔頭的備份（`--compact`、`--skip-comments`、手寫 SQL）不檢查。若你的備份流程會刪掉結尾那一行，請改用 `--skip-dump-date` 或保留該行。
+- **空備份**：還原後沒有任何資料表、collection 或 Redis key。
+
+沒有設定 `checks`（也沒開 `auto_schema_check`）時，報告會提醒這次只證明備份能還原，不代表資料完整。
+
+### 備份自帶資料庫名稱（`database`）
+
+`mysqldump --databases`、`pg_dump --create`、`pg_dumpall` 或 MongoDB 備份會還原到自己的資料庫。備份裡只有一個資料庫時會自動選用；有多個時，用 `database` 指定 checks 要查哪一個（同時使用 `auto_schema_check` 時必填）：
+
+```yaml
+targets:
+  - name: production-mysql
+    engine: mysql
+    path: /backups/all-databases.sql.gz
+    database: shop
+```
+
+MySQL 的 view、trigger 等物件若指定了 `DEFINER` 帳號，會在沙盒內自動補建，不需另外處理。
 
 ### 還原時間上限（RTO）
 
@@ -378,7 +401,7 @@ targets:
 |---|---|
 | PostgreSQL 純 SQL | `pg_dump` 的預設輸出，用 `psql` 還原 |
 | PostgreSQL 自訂格式 | `pg_dump -Fc`，自動偵測（`PGDMP` 魔術位元組）並改用 `pg_restore` |
-| MySQL 純 SQL | `mysqldump` 的輸出 |
+| MySQL 純 SQL | `mysqldump` 的輸出（含 `--databases`） |
 | SQLite | 資料庫檔案本身的完整複本（不是 `.dump` 出來的 SQL 文字），沒有伺服器可以匯入，本來就是一個獨立檔案 |
 | Redis RDB | Redis 二進位快照檔（`.rdb`），自動偵測魔術位元組 `REDIS`，透過拋棄式容器加載並執行完整性校驗 |
 | MongoDB Archive | MongoDB BSON 封裝檔（`.archive` 或 `.archive.gz`），透過拋棄式 `mongo:7.0` 容器以 `mongorestore` 還原並以 `mongosh` 執行斷言 |

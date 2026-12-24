@@ -29,6 +29,7 @@ var (
 	sessionAuthRe   = regexp.MustCompile(`(?i)\bSESSION\s+AUTHORIZATION\s+("((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_$-]*))`)
 	grantToClause   = regexp.MustCompile(`(?i)\bGRANT\b.*?\bTO\s+([^;]+)`)
 	roleTokenRe     = regexp.MustCompile(`^(?:"((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_$-]*))`)
+	createRoleRe    = regexp.MustCompile(`(?i)^CREATE\s+(?:ROLE|USER)\s+(?:"((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_$-]*))`)
 	copyFromStdinRe = regexp.MustCompile(`(?i)^\s*COPY\b.*\bFROM\s+stdin\s*;\s*$`)
 )
 
@@ -51,14 +52,16 @@ const maxPGIdentBytes = 63
 // scanRoles streams r looking for roles the dump expects to exist.
 func scanRoles(r io.Reader) []string {
 	found := map[string]bool{}
-	addRole := func(quoted, unquoted string) {
-		var name string
+	created := map[string]bool{} // by the dump itself, as pg_dumpall does
+	roleName := func(quoted, unquoted string) string {
 		if quoted != "" {
-			name = strings.ReplaceAll(quoted, `""`, `"`)
-		} else {
-			// PostgreSQL folds unquoted identifiers to lower case.
-			name = strings.ToLower(unquoted)
+			return strings.ReplaceAll(quoted, `""`, `"`)
 		}
+		// PostgreSQL folds unquoted identifiers to lower case.
+		return strings.ToLower(unquoted)
+	}
+	addRole := func(quoted, unquoted string) {
+		name := roleName(quoted, unquoted)
 		if name == "" || len(name) > maxPGIdentBytes {
 			return
 		}
@@ -87,6 +90,9 @@ func scanRoles(r io.Reader) []string {
 			if copyFromStdinRe.MatchString(trimmed) {
 				inCopy = true
 			} else {
+				if m := createRoleRe.FindStringSubmatch(trimmed); m != nil {
+					created[roleName(m[1], m[2])] = true
+				}
 				upper := strings.ToUpper(trimmed)
 				if strings.Contains(upper, "OWNER") {
 					for _, m := range ownerToRe.FindAllStringSubmatch(trimmed, -1) {
@@ -128,6 +134,9 @@ func scanRoles(r io.Reader) []string {
 
 	roles := make([]string, 0, len(found))
 	for role := range found {
+		if created[role] {
+			continue
+		}
 		roles = append(roles, role)
 	}
 	sort.Strings(roles) // deterministic order keeps failures reproducible
