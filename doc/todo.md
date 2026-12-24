@@ -63,3 +63,5 @@
 - [x] `database` 設定與自動選用、DEFINER 帳號、pg_dumpall 角色
 - [x] 文字檢查的顯示與個資遮蔽
 - [x] E2E 加入截斷、空備份、`--databases`、DEFINER 案例
+- [ ] 用真實的 MariaDB 備份驗證
+- [ ] 開瀏覽器確認 Control Plane 的檢查結果文字

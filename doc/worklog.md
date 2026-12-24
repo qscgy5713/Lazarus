@@ -16,6 +16,21 @@
 ### 重構
 - `check.Query` 與 `check.Result.Judge` 取代 `verify`、`sqlitecheck` 內重複的查詢與判斷。
 
+### 驗證與發布
+- 已推送至 `main`（`c1c4a71`）；GitHub Actions 的 CI、E2E、Docker 映像發布皆成功。
+- 本機 `go test -race ./...` 與 `make e2e`（17 個目標）通過；E2E 新增截斷、空備份、`--databases`、`DEFINER`、`--flush-privileges` 案例。
+- 另一個工作階段回報的獨立重測：真實 MySQL 備份 15 項檢查全過，拿掉最後一張表的版本正確判為不完整；mysqldump／pg_dump 共 13 種情況皆符合預期。
+- 該工作階段也回報，已在本機 Mac 設定每日自動驗證，首次正式執行成功。執行檔固定為 `c1c4a71`，Lazarus 更新後需重新編譯並替換。
+
+### 升級注意 (Upgrade notes)
+- 備份流程若會刪除 `-- Dump completed` 那一行，備份會判定失敗；請保留該行或改用 `--skip-dump-date`。
+- 內容本來就是空的備份（例如沒有 key 的 Redis）會判定失敗。
+- 備份含多個資料庫又開啟 `auto_schema_check` 時，必須設定 `database`。
+
+### 尚未驗證
+- MariaDB 只用單元測試驗證截斷判斷，還沒用真實備份測過。
+- Control Plane 畫面上新的檢查結果文字，還沒開瀏覽器確認。
+
 ## 2026-12-24（三次 CR）- 全專案 CR 的 23 項問題修正
 
 ### 做什麼 (What)
