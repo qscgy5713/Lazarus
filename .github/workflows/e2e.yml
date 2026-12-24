@@ -6,6 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   e2e:
     name: Real backups, cloud emulators, control plane & worker
@@ -20,16 +27,21 @@ jobs:
           cache: true
 
       - name: Install CLI prerequisites
-        run: sudo apt-get update && sudo apt-get install -y sqlite3 age
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends sqlite3 age
 
       - name: Pre-pull images
         run: |
+          set -euo pipefail
+          pids=()
           for img in postgres:16-alpine mysql:8 redis:7-alpine mongo:7.0 \
                      versity/versitygw fsouza/fake-gcs-server \
                      mcr.microsoft.com/azure-storage/azurite; do
             docker pull -q "$img" &
+            pids+=($!)
           done
-          wait
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
 
       - name: Run E2E suite
         run: ./test/e2e/run.sh

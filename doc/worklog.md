@@ -1,5 +1,59 @@
 # 工作日誌 (Worklog)
 
+## 2026-12-24（二次自審）- 針對 CR 修復 Diff 再次自我審查與修正
+
+### 做什麼 (What)
+針對前次 60 個檔案的大規模修復再次執行完整 Diff Code Review，找出並修正所有殘留回歸、邊界缺陷與 DevOps 執行期問題：
+1. **還原、沙箱與 Worker 邏輯 (`restore`, `sandbox`, `server`, `verify`, `sqlitecheck`, `cmd/lazarus`, `check`)**：
+   - `restore.go` 移除過度寬泛的 `"psql:"` 錯誤標記（避免 Postgres `NOTICE:`/`WARNING:` 誤判還原失敗），改以 `psql: error:`/`psql: fatal:` 與正則精準匹配；`execRestoreStream` 改走鎖保護的 `sb.ContainerName()`。
+   - `roles.go` 修正雙引號識別字正則（支援 `""` 跳脫）；`sandbox.go` 將 `--pids-limit` 放寬至 `1024` 並為 `ExecOutput` 加入 4MB 上限緩衝。
+   - `server/store.go` 僅於新報告不早於 `LastDrilledAt` 時才釋放租約，防止遲到舊報告清除使用中的 Worker 租約；`cmd/lazarus` 在 `ctx.Err() != nil` 關閉時不上報失敗，且避免同指 Control Plane 時重複上報。
+   - `verify.go` 將 SQLite schema 查詢改走 `sqlitecheck.QueryReadOnly`、`applySQLitePatch` 補上 `-safe`、Chaos 毀損複本改建於獨立 `os.MkdirTemp` 目錄避免污染正式備份目錄；`check.go` 補上浮點 epoch `NaN`/`Inf` 防護。
+2. **通知、PDF、設定、Schema、備份與雲端 (`notify`, `certpdf`, `config`, `schema`, `backup`, `*fetch`, `ui`, `report`, `state`, `fetch`, `redischeck`)**：
+   - `notify.go` 為 PagerDuty 補上穩定 `dedup_key` 使 `resolve` 事件合法；拒絕 HTTPS→HTTP 重導向降級並遮蔽 `NewRequest` URL 錯誤；修正 Telegram 跳脫後 4096 字與 Discord 6000 字上限；SMTP 加上 `context.AfterFunc` 取消；HTML 報表補上 `FALLBACK` 徽章。
+   - `certpdf.go` 於計算 SHA-256 指紋前正確推導 `eligible`（兼顧全失敗與全 `MUTED` 情境）。
+   - `config.go` 與 `sandbox.go` 以嚴格正則白名單驗證 `target.Network` 阻擋 `name=host`/`ns:` 繞過；補齊 `notify.format: email` 缺 `smtp` 與 `LAZARUS_AGE_KEY_FILE` 空檔錯誤。
+   - `schema.go` 排除所有 `pg_%` 內部 schema 並改用 `LIMIT 1` 避免大表全掃描，SQLite 迴圈即時響應取消，解析改用 `LastIndex`；`backup.go` 拒絕非一般檔案且 `EACCES`/`EIO` 不再靜默降級舊備份。
+   - `gcsfetch`/`s3fetch`/`azurefetch` 拒絕 HTTPS→HTTP 降級並強化 Bucket/Region/Container/Key 驗證；`gcsfetch` token 端點獨立驗證重導向與快取檔案 `ModTime`/`Size`；`ui.Tracker` 防 `Stop` 後再 `Start` 並改用 `unicode.IsControl`；`report.go` 不分大小寫消毒 `</details>`；`state.go` `maps.Clone` 杜絕 map 競爭；`fetch.go` 保留尾部輸出；`redischeck.go` 寫檔前先驗 `REDIS` header。
+3. **DevOps、CI/CD、K8s 與 E2E**：
+   - `examples/k8s/cronjob.yaml` 將 `dind` 改為 K8s >= 1.29 native sidecar（`initContainers` + `restartPolicy: Always`），僅綁定 `127.0.0.1:2375`、加上 `startupProbe`、Pod `fsGroup: 10001`、`/var/lib/docker` 與共享 `/tmp` emptyDir；K8s 映像標籤統一為 `:1.0.0`。
+   - `action.yml` 改用重導向 URL 解析 `latest`、驗證 `TAG`/OS/ARCH、支援 `sha256sum`/`shasum`、且不覆寫既有的 job 層級 `LAZARUS_*` 變數。
+   - `docker-compose.yml` 為非 root `lazarus` 加上 `group_add: ["${DOCKER_GID:-999}"]`；`examples/systemd/lazarus.service` 移除破壞 host `dockerd` Redis bind-mount 的 `PrivateTmp=true`；修正 `quickstart.sh`、`release.yml`、`ci.yml`、`e2e.yml` 與 `test/e2e/run.sh`。
+
+## 2026-12-24 - 全專案深度 Code Review 與全面修復
+
+### 做什麼 (What)
+針對全專案 25 個 Go 套件、Control Plane 前端、容器與 CI/CD 設定執行完整安全與正確性審查，並完成所有 Critical / High / Medium / Low 缺陷修復：
+1. **Control Plane 與前端 (`internal/server/*`, `cmd/server/main.go`)**：
+   - 修補 `GET /api/v1/auth/me` 未套用 `authLimiter` 導致的暴力破解繞過漏洞；為 `sessionStore` 加入 10,000 上限防 OOM。
+   - 新增 `cloneTargetRecord` 深拷貝與 `pruneHistory` 獨立配置，根治 `GetTargets`/`ClaimPendingTarget` 與 `RecordReportBy` 的 Data Race；遲到舊報告不覆蓋最新狀態。
+   - 狀態檔持久化補上 `tmp.Sync()`、`0600` 權限、錯誤日誌與損毀檔自動備份 (`*.corrupt.<ts>`)。
+   - 修正 `handleExportPDF` 未對 summary 套用 `?tag=` 過濾的問題；移除具寫入副作用的 `GET /api/v1/workers/poll` 並修正只帶 `targets` 參數時被忽略的 bug。
+   - Prometheus `/metrics` 改用合規 `promQuote`（取代 Go `%q`）並新增選用 `-protect-metrics` 與原生 `-tls-cert`/`-tls-key` 支援；加入安全 HTTP 回應標頭與啟動參數正數檢查。
+   - 修復 `index.html` 中 `computeScopedSummary` 因大寫狀態與錯誤欄位名 `t.history` 導致篩選 `#tag` 時所有統計卡片歸零的 bug；同步 `#exportPDFBtn` 的 `?tag=` 並修正未登入輪詢清空 API Key 輸入框的問題。
+2. **報表、PDF 與終端 UI (`internal/certpdf`, `internal/report`, `internal/ui`)**：
+   - `certpdf.go` 全面將相對位移 `Td` 改為絕對文字矩陣 `1 0 0 1 x y Tm`，解決 KPI 與表格欄位漂出畫布不可見的問題；修正 `Eligible` 合規判定、超頁省略提示與 Type1 Helvetica ASCII 安全編碼。
+   - 修補 `report/html.go` 中 `SchemaDrift.MissingTables`/`EmptyTables` 的 Stored XSS，修正空結果顯示與 RPO check 顯示並回傳寫入錯誤。
+   - 修正 `report.Text` 的 `FallbackUsed` nil deref panic 與重複輸出；為 `StepSummary` 補上 Markdown 表格跳脫、動態安全 code fence 與 `</details>` 消毒。
+   - 修正 `ui.Tracker` 游標上移行數 off-by-one、`Start`/`Stop` 資料競爭、double-stop panic 與 rune 安全截斷。
+3. **雲端下載、解壓與加解密 (`gcsfetch`, `s3fetch`, `azurefetch`, `backup`, `decrypt`, `fetch`)**：
+   - `gcsfetch` 將全域 `tokenCache` 改依憑證檔路徑分鍵（杜絕多 Service Account Token 混淆／越權），JWT claims 改用 `json.Marshal` 並統一 `aud = tokenURI` 與驗證 `token_uri` 白名單。
+   - `s3fetch` / `azurefetch` 強化 Bucket/Region/AccountName/Blob 路徑驗證與 `uriEncode`、保留自訂 Endpoint base path、拒絕半組 S3 憑證、修正 `req.Host`、跨網域 Redirect 清除敏感標頭、補上 `ResponseHeaderTimeout`、維持 `0600` 檔案權限。
+   - `decrypt` 補上 `--` 選項終止符、GPG `--pinentry-mode loopback`、Age 改用 `-i -` 經 stdin 傳入私鑰不落盤，搭配 `cappedBuffer` 防 OOM；`zstd` 限制單一 decoder 併發與 128MB 記憶體上限；`backup.LocateAll` 容錯略過斷裂 symlink 與加入同秒檔名排序；`fetch` 輸出套用上限與 `WaitDelay`。
+4. **沙箱、還原與檢查 (`sandbox`, `restore`, `check`, `sqlitecheck`, `redischeck`, `inspect`)**：
+   - `sandbox` 預設加入 `--security-opt=no-new-privileges:true`、`--pids-limit=256`、`--tmpfs` `noexec,nosuid,nodev`，驗證 Docker 參數防 flag 注入與禁止 `host`/`container:*` 網路；`Stop`/`ReapOrphans` 補上 `--volumes` 防匿名 volume 洩漏並清理 `lazarus-redis-*`；新增 `ExecOutput` 分離 stdout/stderr；修正 `waitReady` timeout 與 `Footprint` fallback。
+   - `restore` 在解密/解壓串流後以 `Peek(5)` 自動偵測 `PGDMP`，支援加密/壓縮的 PostgreSQL custom dump；`ApplyPatch` 補上 Postgres role 預建；分離 stdout/stderr 與 4MB 上限緩衝；強化 MongoDB（含 `--stopOnError` 與時間戳剝離）、Redis `--pipe`、PostgreSQL 12+ 與 MySQL 錯誤偵測。
+   - `roles.go` 跳過 `COPY ... FROM stdin;` 資料與 `--` 註解、修正大小寫前置過濾與識別字大小寫折疊，並以隨機 dollar-quote tag 杜絕 `$lazarus$` 注入。
+   - `sqlitecheck` 阻擋 dot-command 與 `ATTACH` 語句、補上 `-readonly -init /dev/null --` 與自動偵測 `-safe`、檢查 0-byte 與 `SQLite format 3\x00` 檔頭、改用專屬暫存目錄連同 `-wal`/`-shm` 清理並即時刪除中間解密檔；`redischeck` 同樣驗證 `REDIS` 檔頭與即時刪除中間解密檔。
+   - `check.go` 改用 `ExecOutput` 與 `MYSQL_PWD`、Redis 引號安全切詞 + 防 `-` flag 注入 + 偵測 `(error)`、MongoDB 去掉尾分號、`ParseTimestamp` 補齊 Postgres `TIMESTAMPTZ` 微秒+兩位時區偏移與微秒/奈秒 epoch、`EvaluateRPO` 拒絕異常未來時間、`Evaluate` 全 nil 時 fail-closed；`inspect` 驗證 `IsRegular()` 防裝置檔無限迴圈。
+5. **通知、設定、排程、Schema、Verify 與 CLI (`notify`, `config`, `schedule`, `schema`, `state`, `verify`, `cmd/lazarus`)**：
+   - `notify` 修補 `n == nil`、跨網域 Redirect 清 header、遮罩錯誤 URL Token、Telegram 先截斷再 `htmlEscape`、`truncate` 不超 2000 bytes、Discord 限制 25 fields、所有管道統一顯示 Fallback 警戒橫幅、PagerDuty 健康時送 `resolve`、SMTP CRLF 檢查與 `sendMailContext` 防 goroutine leak、`buildHTMLReport` 防 nil deref。
+   - `config` 啟用 `KnownFields(true)`、`LAZARUS_AGE_KEY_FILE` 錯誤回報與 `#` 註解過濾、補齊各項邊界與負數檢查；`schedule` 支援 `mon-sun` 與 `5/1`；`schema` 實作 Postgres/SQLite 精確列數查詢與 MySQL `DATABASE()`+`BASE TABLE`，並在 `state.TargetState.SchemaRowCounts` 持久化自動比對 baseline。
+   - `verify` 徹底移除 SQLite `.read %s` 命令注入改由 Go 解密/解壓經 stdin 導入 `sqlite3 -bail --`、Chaos 複製完整 `*file` 屬性且失敗即報錯、`CleanupBackup` 移至外層最後執行且不刪 fallback 備份、ctx 取消不觸發 Fallback/Remediation、hook/remediation 過濾敏感環境變數並終止整個 process group、`AutoSchemaCheck` 改判 `HasCriticalDrift`、Checks 完整彙整 RPO 指標。
+   - `cmd/lazarus` Worker 改由單一 heartbeat goroutine 同步、強制向 Control Plane 回報結果釋放租約（即使未設 `notify: lazarus/always` 或找不到本地 target）、排空 HTTP response body；`runDaemon` 修正 `next.IsZero()` 防止不可能 cron 每次觸發；`init` 改用 `0600` 權限；修正 `inspect`/`export` 錯誤處理。
+6. **DevOps、CI/CD 與文件**：
+   - 修補 `action.yml` Script Injection、對齊 `.goreleaser.yaml` 檔名並驗證 `checksums.txt`；`Dockerfile` 補裝 `age` CLI 並改以非 root 執行；強化 `Dockerfile.server`、`docker-compose.yml`、CI/E2E/Docker workflows、K8s Deployment/CronJob、systemd 單位檔、`quickstart.sh`、`test/e2e/run.sh`、`test/e2e/azupload` 與 `lazarus.example.yml`。
+
 ## 2026-10-07（下午）- 補完剩餘缺口：排程、租約、稽核留存、具名使用者、E2E
 
 ### 做什麼 (What)
@@ -78,6 +132,6 @@
 1. **問題**：若強制要求 Token，將破壞既有開發者本機環境與 CI/CD 流程的體驗。
    - **解法**：設計向下相容機制，當 Control Plane 未配置金鑰時，預設授予 `RoleAdmin`，無需額外配置即可無縫升級。
 2. **問題**：Worker 輪詢時可能有多台 Runner 同時競爭同一個待執行的目標。
-   - **解法**：在 `Store.ClaimPendingTarget` 中加讀寫鎖 (`sync.Mutex`)，在找到 `TriggerPending` 目標的當下立即重置為 `false`，並即時指派給認領的 Worker，徹底杜絕重複認領。
+   - **解法**：在 `Store.ClaimPendingTarget` 中加讀寫鎖 (`sync.RWMutex`)，在找到 `TriggerPending` 目標的當下立即重置為 `false`，並即時指派給認領的 Worker，徹底杜絕重複認領。
 3. **問題**：單元測試中 `handleTriggerTarget` 回應 `StatusAccepted` (202)，原有測試誤斷言為 200。
    - **解法**：修正測試斷言為符合 RESTful 非同步任務規範的 `http.StatusAccepted` (202)。

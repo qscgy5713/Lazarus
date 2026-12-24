@@ -39,3 +39,12 @@
 - [x] E2E 腳本與 CI 工作流程（6 種資料庫、GPG/age、S3/GCS/Azure 模擬器、RBAC、Worker 租約）
 - [ ] SSO / OIDC 整合（待決定身分提供者）
 - [ ] 多節點高可用（待決定資料庫，例如 PostgreSQL）
+
+## 全專案深度 CR 修正 (2026-12-24)
+- [x] Control Plane：修補 `/api/v1/auth/me` 限流繞過、Store 深拷貝消除 `GetTargets`/`pruneHistory` Data Race、`handleExportPDF` 套用 tag scoped summary、移除 GET poll 寫入副作用與修復 `targets` 參數解析、Prometheus `promQuote` 合規跳脫與選用 `-protect-metrics`、`-tls-cert`/`-tls-key`、狀態檔 `0600`+`fsync`+損毀備份、sessionStore 上限與安全 HTTP headers
+- [x] Web UI：修復 `computeScopedSummary` tag 篩選統計歸零、`#exportPDFBtn` 同步 `?tag=`、未登入輪詢不清空輸入中的 API Key
+- [x] 報表與終端 UI：修正 `certpdf` 絕對定位 `Tm` 與編碼/超頁提示、修補 `report/html.go` Stored XSS、修正 `report.Text` fallback nil deref 與 Markdown/HTML 注入、修正 `ui.Tracker` 游標 off-by-one 與併發/double-stop panic
+- [x] 雲端存取、解壓與加解密：`gcsfetch` 依憑證分鍵 `tokenCache` 與 JWT `json.Marshal`/`token_uri` 白名單、`s3fetch`/`azurefetch` URL 轉義與 Host/路徑驗證、跨網域 Redirect 清敏感 Header、維持 `0600` 下載權限、`zstd` 記憶體與併發上限、`decrypt` 補 `--`/GPG `loopback`/Age stdin 傳鑰不落盤
+- [x] 沙箱、還原與檢查：預設 `no-new-privileges`/`pids-limit`、Docker `--volumes` 清理、`restore` 解密/解壓後 `Peek(5)` 偵測 `PGDMP`、強化 Mongo/Redis/Postgres/MySQL 錯誤偵測與分離 stderr、`roles.go` 跳過 `COPY` 區塊與隨機 dollar-quote tag、SQLite 禁 dot-command/`ATTACH` + `-readonly`/`-safe` + 0-byte 檔頭檢查、Redis RDB 0-byte 檔頭檢查與清理、`check.go` RPO `TIMESTAMPTZ`/微秒奈秒 epoch 與未來時間防呆、`inspect` 檢查 `IsRegular()`
+- [x] 通知、設定、排程、Schema、Verify 與 CLI：`notify` 平台長度/跳脫/Fallback 橫幅/SMTP CRLF 與 timeout、`config` 啟用 `KnownFields` 與邊界檢查、`schedule` 支援 `mon-sun` 與 `5/1`、`schema` 精確列數查詢與持久化 baseline、`verify` SQLite patch 改 stdin 導入/Chaos 複製完整屬性/`CleanupBackup` 順序/hook 過濾敏感環境變數與 process group kill、Worker 強制上報與單一 heartbeat goroutine、`runDaemon` 檢查 `next.IsZero()`
+- [x] DevOps、CI/CD 與文件：修補 `action.yml` Script Injection 與 Release 下載驗章、`Dockerfile` 補裝 `age` 與非 root、強化 `docker-compose.yml`/K8s/systemd/E2E 腳本、同步 `doc/plan.md`、`doc/worklog.md` 與 `doc/todo.md`

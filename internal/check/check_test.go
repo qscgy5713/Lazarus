@@ -267,3 +267,31 @@ func TestStripMySQLPasswordWarning(t *testing.T) {
 		t.Fatalf("unrelated output changed: %q", out)
 	}
 }
+
+func TestParseTimestampPostgresAndSubSecondEpochs(t *testing.T) {
+	// Standard Postgres TIMESTAMPTZ with microseconds and two-digit offset.
+	if _, err := ParseTimestamp("2026-10-07 15:04:05.123456+00"); err != nil {
+		t.Fatalf("Postgres TIMESTAMPTZ parse failed: %v", err)
+	}
+	// Microseconds and nanoseconds must not turn into year 55000+.
+	now := time.Now().UTC()
+	gotMicro, err := ParseTimestamp("1791350400000000")
+	if err != nil || gotMicro.Year() != 2026 {
+		t.Fatalf("microsecond epoch = (%v, %v), want year 2026", gotMicro, err)
+	}
+	gotNano, err := ParseTimestamp("1791350400000000000")
+	if err != nil || gotNano.Year() != 2026 {
+		t.Fatalf("nanosecond epoch = (%v, %v), want year 2026", gotNano, err)
+	}
+
+	// Far-future timestamp must fail RPO rather than passing with lag=0.
+	future := now.Add(24 * time.Hour).Format(time.RFC3339)
+	if passed, _, _ := EvaluateRPO(future, config.Check{MaxRPO: time.Hour}); passed {
+		t.Fatal("far-future timestamp passed RPO; want rejection")
+	}
+
+	// All-nil numeric check must fail closed.
+	if passed, _ := Evaluate(42, config.Check{}); passed {
+		t.Fatal("Evaluate with no numeric expectations should fail closed")
+	}
+}

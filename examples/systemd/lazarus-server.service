@@ -5,25 +5,32 @@ After=network.target
 # Prerequisites:
 #   sudo useradd -r -s /bin/false lazarus
 #   sudo mkdir -p /var/lib/lazarus /opt/lazarus
-#   sudo chown -R lazarus:lazarus /var/lib/lazarus /opt/lazarus
+#   sudo chown root:root /opt/lazarus && sudo chmod 0755 /opt/lazarus
+#   sudo chown lazarus:lazarus /var/lib/lazarus && sudo chmod 0750 /var/lib/lazarus
+#   sudo chown root:lazarus /opt/lazarus/server.env && sudo chmod 0640 /opt/lazarus/server.env
 
 [Service]
 Type=simple
 User=lazarus
 Group=lazarus
-WorkingDirectory=/opt/lazarus
+WorkingDirectory=/var/lib/lazarus
 ExecStart=/opt/lazarus/lazarus-server -addr :8080 -state /var/lib/lazarus/lazarus-server.json
 Restart=always
 RestartSec=5s
 
-# Secrets and configuration overrides (e.g. SERVER_API_KEY, ALERT_WEBHOOK_URL)
+# Secrets and RBAC configuration (ADMIN_KEY, VIEWER_KEY, USERS_FILE, ALERT_WEBHOOK_URL).
+# Remove the leading '-' in production so a missing server.env fails closed instead of booting open.
 EnvironmentFile=-/opt/lazarus/server.env
 
 # Sandboxing and security hardening
 NoNewPrivileges=true
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+ReadWritePaths=/var/lib/lazarus
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectControlGroups=true
 
 [Install]
 WantedBy=multi-user.target

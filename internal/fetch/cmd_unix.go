@@ -5,10 +5,12 @@ package fetch
 import (
 	"os/exec"
 	"syscall"
+	"time"
 )
 
 func prepareCmd(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil

@@ -1,3 +1,10 @@
+# NOTE: Modern Kubernetes clusters (>= 1.24) use containerd/CRI-O rather than
+# Docker, and mounting a host Docker socket grants root-equivalent node access.
+# This example uses an isolated Docker-in-Docker (DinD) native sidecar
+# (Kubernetes >= 1.29 initContainer with restartPolicy: Always) over localhost
+# so Lazarus never touches the host runtime and the Job terminates cleanly once
+# the drill completes. For SQLite-only targets, remove the dind sidecar and
+# DOCKER_HOST completely.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -12,28 +19,80 @@ spec:
   failedJobsHistoryLimit: 5
   jobTemplate:
     spec:
+      # Do not retry failed drills (a broken backup should alert once, not 6 times).
+      backoffLimit: 0
+      # Bound hung drills so concurrencyPolicy: Forbid never blocks future runs forever.
+      activeDeadlineSeconds: 7200
       template:
         metadata:
           labels:
             app.kubernetes.io/name: lazarus-runner
         spec:
-          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            fsGroup: 10001
+          initContainers:
+            # Native sidecar (Kubernetes >= 1.29): starts before lazarus, waits
+            # until dockerd responds on localhost, and shuts down automatically
+            # when the lazarus container exits.
+            - name: dind
+              image: docker:27-dind
+              restartPolicy: Always
+              args:
+                - "--host=tcp://127.0.0.1:2375"
+              securityContext:
+                privileged: true
+              env:
+                - name: DOCKER_TLS_CERTDIR
+                  value: ""
+              startupProbe:
+                exec:
+                  command: ["docker", "-H", "tcp://127.0.0.1:2375", "info"]
+                initialDelaySeconds: 2
+                periodSeconds: 2
+                failureThreshold: 30
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 512Mi
+                limits:
+                  cpu: 2000m
+                  memory: 2Gi
+              volumeMounts:
+                - name: dind-storage
+                  mountPath: /var/lib/docker
+                - name: shared-tmp
+                  mountPath: /tmp
           containers:
             - name: lazarus
-              image: ghcr.io/qscgy5713/lazarus:latest
+              # Pin a release tag or image digest in production (semver without 'v').
+              image: ghcr.io/qscgy5713/lazarus:1.0.0
               imagePullPolicy: IfNotPresent
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 10001
+                runAsGroup: 10001
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
               args:
                 - "--config"
                 - "/etc/lazarus/lazarus.yml"
               env:
+                # Set state_file: /var/lib/lazarus/lazarus-state.json in lazarus-config
+                # so baselines persist on the mounted PVC.
+                - name: DOCKER_HOST
+                  value: "tcp://127.0.0.1:2375"
+                # Prefer HTTPS / TLS or a cluster NetworkPolicy for internal reporting.
                 - name: LAZARUS_WEBHOOK_URL
                   value: "http://lazarus-server:8080/api/v1/reports"
                 - name: LAZARUS_API_KEY
                   valueFrom:
                     secretKeyRef:
                       name: lazarus-secret
-                      key: api-key
-                      optional: true
+                      key: admin-key
+                      optional: false
                 - name: AWS_ACCESS_KEY_ID
                   valueFrom:
                     secretKeyRef:
@@ -46,22 +105,29 @@ spec:
                       name: backup-cloud-credentials
                       key: aws-secret-access-key
                       optional: true
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 1000m
+                  memory: 512Mi
               volumeMounts:
                 - name: config
                   mountPath: /etc/lazarus
                   readOnly: true
-                - name: docker-sock
-                  mountPath: /var/run/docker.sock
                 - name: state
                   mountPath: /var/lib/lazarus
+                - name: shared-tmp
+                  mountPath: /tmp
           volumes:
             - name: config
               configMap:
                 name: lazarus-config
-            - name: docker-sock
-              hostPath:
-                path: /var/run/docker.sock
-                type: Socket
             - name: state
               persistentVolumeClaim:
                 claimName: lazarus-state-pvc
+            - name: dind-storage
+              emptyDir: {}
+            - name: shared-tmp
+              emptyDir: {}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -37,8 +38,16 @@ func Text(w io.Writer, results []verify.Result, quiet bool) bool {
 		printedAny = true
 
 		if r.FallbackUsed {
-			fmt.Fprintf(w, "      fallback: recovered using %s (RPO: %s)\n",
-				filepath.Base(r.Backup.Path), r.FallbackRPO.Round(time.Second))
+			fb := r.FallbackBackup
+			if fb == nil {
+				fb = r.Backup
+			}
+			if fb != nil {
+				fmt.Fprintf(w, "      fallback: recovered using %s (RPO: %s)\n",
+					filepath.Base(fb.Path), r.FallbackRPO.Round(time.Second))
+			} else if r.FallbackMessage != "" {
+				fmt.Fprintf(w, "      fallback: %s\n", r.FallbackMessage)
+			}
 		}
 
 		if r.Backup != nil {
@@ -73,8 +82,8 @@ func Text(w io.Writer, results []verify.Result, quiet bool) bool {
 			fmt.Fprintf(w, "      remediation playbook: %s (status: %s, duration: %s)\n",
 				r.Remediation.Command, status, r.Remediation.Duration.Round(time.Millisecond))
 		}
-		if r.FallbackUsed {
-			fmt.Fprintf(w, "      fallback: %s\n", r.FallbackMessage)
+		if r.FallbackUsed && r.FallbackMessage != "" && (r.FallbackBackup != nil || r.Backup != nil) {
+			fmt.Fprintf(w, "      fallback detail: %s\n", r.FallbackMessage)
 		}
 		if r.ChaosInjected {
 			if r.ChaosPassed {
@@ -248,8 +257,49 @@ func tally(results []verify.Result) (passed, failed int) {
 	return passed, failed
 }
 
+type stickyWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (sw *stickyWriter) Write(p []byte) (int, error) {
+	if sw.err != nil {
+		return 0, sw.err
+	}
+	n, err := sw.w.Write(p)
+	if err != nil {
+		sw.err = err
+	}
+	return n, err
+}
+
+func escapeMDCell(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	s = strings.ReplaceAll(s, "`", "'")
+	return s
+}
+
+func safeCodeFence(content string) string {
+	fence := "```"
+	for strings.Contains(content, fence) {
+		fence += "`"
+	}
+	return fence
+}
+
+var detailsCloseRe = regexp.MustCompile(`(?i)</details\s*>`)
+
+func sanitizeDetailsContent(s string) string {
+	return detailsCloseRe.ReplaceAllString(s, "&lt;/details&gt;")
+}
+
 // StepSummary writes a GitHub Flavored Markdown summary suitable for GITHUB_STEP_SUMMARY.
 func StepSummary(w io.Writer, results []verify.Result) error {
+	sw := &stickyWriter{w: w}
+	w = sw
+
 	passed, failed := tally(results)
 	total := passed + failed
 
@@ -304,7 +354,7 @@ func StepSummary(w io.Writer, results []verify.Result) error {
 		}
 
 		fmt.Fprintf(w, "| `%s` | %s | `%s` | %s | %s | %s | %s | %s |\n",
-			r.Target, status, r.Stage, duration, restoreDuration, backupSize, resourceStr, checksStr)
+			escapeMDCell(r.Target), status, escapeMDCell(string(r.Stage)), duration, restoreDuration, backupSize, resourceStr, checksStr)
 	}
 	fmt.Fprintln(w)
 
@@ -342,7 +392,9 @@ func StepSummary(w io.Writer, results []verify.Result) error {
 			fmt.Fprintf(w, "- **Command**: `%s`\n", r.Remediation.Command)
 			fmt.Fprintf(w, "- **Status**: %s (Duration: %s)\n", remStatus, r.Remediation.Duration.Round(time.Millisecond))
 			if r.Remediation.Output != "" {
-				fmt.Fprintf(w, "- **Output**:\n```text\n%s\n```\n", r.Remediation.Output)
+				out := sanitizeDetailsContent(r.Remediation.Output)
+				fence := safeCodeFence(out)
+				fmt.Fprintf(w, "- **Output**:\n%stext\n%s\n%s\n", fence, out, fence)
 			}
 			if r.Remediation.Error != "" {
 				fmt.Fprintf(w, "- **Error**: `%s`\n", r.Remediation.Error)
@@ -376,7 +428,9 @@ func StepSummary(w io.Writer, results []verify.Result) error {
 				fmt.Fprintln(w)
 			}
 			if r.LogsTail != "" {
-				fmt.Fprintf(w, "<details><summary><b>Container Stderr / Logs Tail (Last 50 lines)</b></summary>\n\n```text\n%s\n```\n</details>\n\n", strings.TrimSpace(r.LogsTail))
+				tail := sanitizeDetailsContent(strings.TrimSpace(r.LogsTail))
+				fence := safeCodeFence(tail)
+				fmt.Fprintf(w, "<details><summary><b>Container Stderr / Logs Tail (Last 50 lines)</b></summary>\n\n%stext\n%s\n%s\n</details>\n\n", fence, tail, fence)
 			}
 			if r.DebugHint != "" {
 				fmt.Fprintf(w, "> **Debug Command**: `%s`\n\n", r.DebugHint)
@@ -385,7 +439,7 @@ func StepSummary(w io.Writer, results []verify.Result) error {
 	}
 
 	fmt.Fprintf(w, "---\n*Drill verified by [Lazarus](https://github.com/chen-yuju/Lazarus) at %s*\n", time.Now().UTC().Format(time.RFC3339))
-	return nil
+	return sw.err
 }
 
 // WriteGitHubStepSummaryIfPresent checks if GITHUB_STEP_SUMMARY environment variable
@@ -400,7 +454,10 @@ func WriteGitHubStepSummaryIfPresent(results []verify.Result) error {
 	if err != nil {
 		return fmt.Errorf("open GITHUB_STEP_SUMMARY: %w", err)
 	}
-	defer f.Close()
-
-	return StepSummary(f, results)
+	writeErr := StepSummary(f, results)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }

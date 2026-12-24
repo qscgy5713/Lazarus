@@ -83,3 +83,30 @@ func TestGenerateHTMLReport(t *testing.T) {
 		t.Errorf("HTML missing print stylesheet")
 	}
 }
+
+func TestGenerateHTMLReportEscapesSchemaDriftXSS(t *testing.T) {
+	results := []verify.Result{
+		{
+			Target: "db",
+			Passed: false,
+			Stage:  verify.StageSchema,
+			SchemaDrift: &schema.DriftReport{
+				TotalTables:      1,
+				MissingTables:    []string{`<script>alert(1)</script>`},
+				EmptyTables:      []string{`<img src=x onerror=alert(2)>`},
+				HasCriticalDrift: true,
+			},
+		},
+	}
+	var buf bytes.Buffer
+	if err := HTML(&buf, results, "Test"); err != nil {
+		t.Fatalf("HTML() error = %v", err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "<script>alert(1)</script>") || strings.Contains(out, "<img src=x onerror=alert(2)>") {
+		t.Fatalf("HTML report contains unescaped schema drift table names:\n%s", out)
+	}
+	if !strings.Contains(out, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Errorf("expected escaped missing table name in HTML output")
+	}
+}

@@ -3,7 +3,9 @@
 package backup
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -83,6 +85,9 @@ func Identify(path string) (*File, error) {
 	if info.IsDir() {
 		return nil, fmt.Errorf("%q is a directory, not a backup file", path)
 	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
 	return parseBackupFile(path, info)
 }
 
@@ -102,33 +107,58 @@ func LocateAll(pattern string) ([]*File, error) {
 	}
 
 	var candidates []fileCandidate
+	var firstStatErr error
 	for _, match := range matches {
 		info, err := os.Stat(match)
 		if err != nil {
+			// Skip dangling symlinks or files rotated away between Glob and Stat.
+			if os.IsNotExist(err) {
+				if firstStatErr == nil {
+					firstStatErr = err
+				}
+				continue
+			}
 			return nil, fmt.Errorf("stat %q: %w", match, err)
 		}
-		if info.IsDir() {
+		if info.IsDir() || !info.Mode().IsRegular() {
 			continue
 		}
 		candidates = append(candidates, fileCandidate{path: match, info: info})
 	}
 
 	if len(candidates) == 0 {
+		if firstStatErr != nil {
+			return nil, fmt.Errorf("no accessible backup file matches %q: %w", pattern, firstStatErr)
+		}
 		return nil, fmt.Errorf("no backup file matches %q (only directories)", pattern)
 	}
 
-	// Sort newest first
+	// Sort newest first; break same-second ties deterministically by path descending.
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].info.ModTime().After(candidates[j].info.ModTime())
+		ti, tj := candidates[i].info.ModTime(), candidates[j].info.ModTime()
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return candidates[i].path > candidates[j].path
 	})
 
 	var out []*File
+	var firstParseErr error
 	for _, c := range candidates {
 		f, err := parseBackupFile(c.path, c.info)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				if firstParseErr == nil {
+					firstParseErr = err
+				}
+				continue
+			}
 			return nil, err
 		}
 		out = append(out, f)
+	}
+	if len(out) == 0 {
+		return nil, firstParseErr
 	}
 
 	return out, nil
@@ -210,11 +240,9 @@ func detectFormat(path string, opaque bool) (Format, error) {
 		return FormatMongoArchive, nil
 	}
 
-	// A gzipped or encrypted dump is almost always plain SQL underneath;
-	// pg_dump's custom format is already compressed internally, so people
-	// rarely gzip (let alone encrypt) it on top. Reading the magic bytes
-	// would mean decompressing/decrypting here, which isn't worth it — the
-	// restore step streams through both anyway.
+	// For compressed or encrypted archives without an explicit .rdb/.archive
+	// extension, default to plain SQL here; the restore step sniffs the
+	// decrypted/decompressed magic bytes (e.g. PGDMP) to pick pg_restore.
 	if opaque {
 		return FormatPlainSQL, nil
 	}
@@ -226,8 +254,11 @@ func detectFormat(path string, opaque bool) (Format, error) {
 	defer f.Close()
 
 	header := make([]byte, len(pgDumpCustomMagic))
-	n, err := f.Read(header)
-	if err != nil && n == 0 {
+	n, err := io.ReadFull(f, header)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", fmt.Errorf("read backup header %q: %w", path, err)
+	}
+	if n == 0 {
 		// An empty file is a broken backup, but that's the restore step's
 		// verdict to deliver with a useful error — not a format question.
 		return FormatPlainSQL, nil

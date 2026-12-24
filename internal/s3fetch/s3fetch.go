@@ -32,11 +32,29 @@ type Downloader struct {
 
 // New creates a new Downloader with default HTTP client.
 func New() *Downloader {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 30 * time.Second
 	return &Downloader{
 		client: &http.Client{
 			// Do not set fixed http.Client.Timeout: for multi-gigabyte backup downloads,
 			// a client timeout aborts long-running transfers. Cancellation is governed
 			// by the passed-in context.Context instead.
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if len(via) > 0 {
+					if strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+						return fmt.Errorf("refusing insecure redirect downgrade from https to %s", req.URL.Scheme)
+					}
+					if !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+						req.Header.Del("Authorization")
+						req.Header.Del("x-amz-security-token")
+					}
+				}
+				return nil
+			},
 		},
 	}
 }
@@ -77,6 +95,11 @@ func (d *Downloader) Download(ctx context.Context, cfg *config.S3Config, destPat
 	now := time.Now().UTC()
 	dateStamp := now.Format("20060102")
 	amzDate := now.Format("20060102T150405Z")
+
+	// Reject half-configured credentials instead of silently falling back to anonymous access.
+	if (cfg.AccessKeyID != "") != (cfg.SecretAccessKey != "") {
+		return fmt.Errorf("s3 credentials incomplete: both access_key_id and secret_access_key must be set")
+	}
 
 	// If credentials are provided, sign with AWS SigV4
 	if cfg.AccessKeyID != "" && cfg.SecretAccessKey != "" {
@@ -169,9 +192,49 @@ func (pr *progressReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func validBucketName(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.Contains(s, "..") {
+		return false
+	}
+	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.HasPrefix(s, "-") || strings.HasSuffix(s, "-") {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '.' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func validRegion(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if !isAlnum && r != '-' {
+			return false
+		}
+		if (i == 0 || i == len(s)-1) && !isAlnum {
+			return false
+		}
+	}
+	return true
+}
+
 // buildURL constructs the target URL and host header for S3 or S3-compatible endpoints.
 func buildURL(cfg *config.S3Config) (string, string, error) {
+	if !validBucketName(cfg.Bucket) {
+		return "", "", fmt.Errorf("invalid s3 bucket name %q", cfg.Bucket)
+	}
 	key := strings.TrimPrefix(cfg.Key, "/")
+	for _, seg := range strings.Split(key, "/") {
+		if seg == ".." {
+			return "", "", fmt.Errorf("invalid s3 key %q: must not contain '..' segment", cfg.Key)
+		}
+	}
+	encodedKey := uriEncode(key, false)
 
 	if cfg.Endpoint != "" {
 		endpoint := strings.TrimRight(cfg.Endpoint, "/")
@@ -179,16 +242,22 @@ func buildURL(cfg *config.S3Config) (string, string, error) {
 		if err != nil {
 			return "", "", fmt.Errorf("invalid endpoint: %w", err)
 		}
-		// Path-style: endpoint/bucket/key
-		fullPath := fmt.Sprintf("/%s/%s", cfg.Bucket, key)
-		u.Path = fullPath
-		return u.String(), u.Host, nil
+		if u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
+			return "", "", fmt.Errorf("invalid endpoint %q: must include http/https scheme and host", cfg.Endpoint)
+		}
+		// Path-style preserving any base path on the custom endpoint
+		basePath := strings.TrimRight(u.EscapedPath(), "/")
+		rawPath := basePath + "/" + uriEncode(cfg.Bucket, true) + "/" + encodedKey
+		return fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, rawPath), u.Host, nil
 	}
 
 	// Default AWS S3 endpoint
 	region := cfg.Region
 	if region == "" {
 		region = "us-east-1"
+	}
+	if !validRegion(region) {
+		return "", "", fmt.Errorf("invalid s3 region %q", region)
 	}
 
 	// Buckets with dots in their name cannot use virtual-hosted style over HTTPS
@@ -201,19 +270,19 @@ func buildURL(cfg *config.S3Config) (string, string, error) {
 		} else {
 			host = fmt.Sprintf("s3.%s.amazonaws.com", region)
 		}
-		return fmt.Sprintf("https://%s/%s/%s", host, cfg.Bucket, key), host, nil
+		return fmt.Sprintf("https://%s/%s/%s", host, uriEncode(cfg.Bucket, true), encodedKey), host, nil
 	}
 
 	if region == "us-east-1" {
 		host := fmt.Sprintf("%s.s3.amazonaws.com", cfg.Bucket)
-		return fmt.Sprintf("https://%s/%s", host, key), host, nil
+		return fmt.Sprintf("https://%s/%s", host, encodedKey), host, nil
 	}
 	host := fmt.Sprintf("%s.s3.%s.amazonaws.com", cfg.Bucket, region)
-	return fmt.Sprintf("https://%s/%s", host, key), host, nil
+	return fmt.Sprintf("https://%s/%s", host, encodedKey), host, nil
 }
 
 func signRequest(req *http.Request, cfg *config.S3Config, host, region, dateStamp, amzDate string) {
-	req.Header.Set("Host", host)
+	req.Host = host
 	req.Header.Set("x-amz-date", amzDate)
 	req.Header.Set("x-amz-content-sha256", emptyPayloadHash)
 	if cfg.SessionToken != "" {

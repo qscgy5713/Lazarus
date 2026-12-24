@@ -14,12 +14,24 @@ services:
       dockerfile: Dockerfile.server
     container_name: lazarus-server
     ports:
-      - "8080:8080"
+      # Bind to localhost by default so an unauthenticated dev instance is
+      # never exposed to the LAN. Set ADMIN_KEY / VIEWER_KEY / USERS_FILE
+      # before binding publicly.
+      - "127.0.0.1:8080:8080"
     environment:
       - SERVER_API_KEY
+      - ADMIN_KEY
+      - VIEWER_KEY
+      - USERS_FILE
+      - ALERT_WEBHOOK_URL
+      - ALERT_FORMAT
       - OVERDUE_THRESHOLD=26h
     volumes:
       - lazarus-server-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz || exit 1"]
@@ -30,6 +42,16 @@ services:
 
   lazarus:
     build: .
+    profiles: ["runner"]
+    # The runner image executes as non-root UID 10001 (lazarus). Grant access to
+    # the host Docker socket via DOCKER_GID (e.g. export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)),
+    # and ensure mounted config/backup files are readable by UID 10001.
+    group_add:
+      - "${DOCKER_GID:-999}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     volumes:
       # Your real config and backup directory — adjust the host paths.
       - ./lazarus.yml:/etc/lazarus/lazarus.yml:ro
@@ -38,11 +60,20 @@ services:
       # since --rm throws away the container (and anything written to its
       # own filesystem) every time.
       - lazarus-state:/var/lib/lazarus
+      # WARNING: mounting the host Docker socket grants root-equivalent access
+      # to the host Docker daemon. Only use on dedicated, trusted hosts.
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - LAZARUS_WEBHOOK_URL
       - LAZARUS_API_KEY
       - LAZARUS_GPG_PASSPHRASE
+      - LAZARUS_AGE_IDENTITY
+      - LAZARUS_AGE_KEY_FILE
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+      - AZURE_STORAGE_KEY
+      - GOOGLE_APPLICATION_CREDENTIALS
 
 volumes:
   lazarus-server-data:

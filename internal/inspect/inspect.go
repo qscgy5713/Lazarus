@@ -4,6 +4,7 @@ package inspect
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -42,16 +43,26 @@ func InspectFile(path string) (*Report, error) {
 	}
 	defer f.Close()
 
-	// Read magic bytes header
+	// Stat the opened FD to avoid TOCTOU and reject special files (e.g. /dev/zero).
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat backup file: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", file.Path)
+	}
+
+	// Read magic bytes header and feed directly into the SHA-256 hasher
+	// so we stream the file in a single pass without seeking.
 	header := make([]byte, 16)
-	n, _ := f.Read(header)
+	n, err := io.ReadFull(f, header)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, fmt.Errorf("read backup header: %w", err)
+	}
 	magicHex := hex.EncodeToString(header[:n])
 
-	// Compute SHA-256 checksum
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("seek backup file: %w", err)
-	}
 	hasher := sha256.New()
+	_, _ = hasher.Write(header[:n])
 	if _, err := io.Copy(hasher, f); err != nil {
 		return nil, fmt.Errorf("hash backup file: %w", err)
 	}
@@ -60,10 +71,10 @@ func InspectFile(path string) (*Report, error) {
 	return &Report{
 		Path:        file.Path,
 		FileName:    filepath.Base(file.Path),
-		Size:        file.Size,
-		HumanSize:   backup.HumanSize(file.Size),
-		ModTime:     file.ModTime,
-		Age:         file.Age(time.Now()),
+		Size:        fi.Size(),
+		HumanSize:   backup.HumanSize(fi.Size()),
+		ModTime:     fi.ModTime(),
+		Age:         time.Since(fi.ModTime()),
 		Format:      file.Format,
 		Compression: file.Compression,
 		Compressed:  file.Compressed,

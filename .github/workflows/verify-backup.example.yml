@@ -1,26 +1,31 @@
-name: Weekly Backup Restoration Drill
+# Example workflow for downstream repositories.
+# Copy this file into your own repository as .github/workflows/verify-backup.yml
+# and uncomment the schedule trigger below. (The schedule is commented out here
+# so this template doesn't run weekly against Lazarus's own repo without a lazarus.yml.)
+name: Weekly Backup Restoration Drill (Example)
 
 on:
-  schedule:
-    # Run every Sunday at 04:00 UTC
-    - cron: '0 4 * * 0'
+  # schedule:
+  #   # Run every Sunday at 04:00 UTC
+  #   - cron: '0 4 * * 0'
   workflow_dispatch: # Allow manual trigger from GitHub UI
+
+permissions:
+  contents: read
 
 jobs:
   verify-backups:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-
       - name: Run Lazarus Backup Verification
-        uses: qscgy5713/Lazarus@main
+        # Pin a specific release tag (e.g. @v1.0.0) or full commit SHA in production.
+        uses: qscgy5713/Lazarus@v1.0.0
         with:
           config: 'lazarus.yml'
+          version: 'v1.0.0'
           webhook-url: ${{ secrets.LAZARUS_WEBHOOK_URL }}
           api-key: ${{ secrets.LAZARUS_API_KEY }}

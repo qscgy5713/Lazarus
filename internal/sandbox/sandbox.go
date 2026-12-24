@@ -4,13 +4,17 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,8 +41,23 @@ const (
 
 // Sandbox is a running throwaway database container.
 type Sandbox struct {
+	mu     sync.RWMutex
 	Name   string
 	Engine config.Engine
+}
+
+// ContainerName returns the running container's name safely under the lock.
+func (s *Sandbox) ContainerName() string {
+	return s.containerName()
+}
+
+func (s *Sandbox) containerName() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.Name
 }
 
 // nameCounter disambiguates sandbox names started within the same
@@ -70,21 +89,63 @@ func StartWithMount(ctx context.Context, engine config.Engine, image, dataDir st
 	return StartWithOptions(ctx, engine, image, Options{DataDir: dataDir})
 }
 
+var validNetworkName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+func validateDockerFlagArg(label, val string) error {
+	if strings.HasPrefix(val, "-") || strings.ContainsAny(val, " \t\r\n") {
+		return fmt.Errorf("invalid sandbox %s %q", label, val)
+	}
+	return nil
+}
+
 // StartWithOptions launches a container with fine-grained mounts and resource constraints.
 func StartWithOptions(ctx context.Context, engine config.Engine, image string, opts Options) (*Sandbox, error) {
-	name := fmt.Sprintf("lazarus-verify-%d-%d", time.Now().UnixNano(), nameCounter.Add(1))
+	if image == "" {
+		return nil, fmt.Errorf("sandbox image is required")
+	}
+	if err := validateDockerFlagArg("image", image); err != nil {
+		return nil, err
+	}
 
 	netMode := "none"
 	if opts.Network != "" {
-		netMode = opts.Network
+		trimmedNet := strings.TrimSpace(opts.Network)
+		if trimmedNet != "" {
+			if strings.EqualFold(trimmedNet, "host") || !validNetworkName.MatchString(trimmedNet) {
+				return nil, fmt.Errorf("disallowed sandbox network %q: host/container/custom-syntax network breaks isolation", opts.Network)
+			}
+			netMode = trimmedNet
+		}
 	}
+	if opts.MemoryLimit != "" {
+		if err := validateDockerFlagArg("memory_limit", opts.MemoryLimit); err != nil {
+			return nil, err
+		}
+	}
+	if opts.CPUs != "" {
+		if err := validateDockerFlagArg("cpus", opts.CPUs); err != nil {
+			return nil, err
+		}
+	}
+	if opts.DataDir != "" && strings.ContainsAny(opts.DataDir, ",:\r\n") {
+		return nil, fmt.Errorf("invalid sandbox data_dir %q", opts.DataDir)
+	}
+
+	name := fmt.Sprintf("lazarus-verify-%d-%d", time.Now().UnixNano(), nameCounter.Add(1))
+
 	args := []string{
 		"run", "--detach", "--name", name, "--rm", "--network", netMode,
+		"--security-opt=no-new-privileges:true",
+		"--pids-limit=1024",
 		"--label", "lazarus.sandbox=true",
 		"--label", fmt.Sprintf("lazarus.created_at=%d", time.Now().Unix()),
 	}
 	if opts.ReadOnlyRootfs {
-		args = append(args, "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/run")
+		args = append(args,
+			"--read-only",
+			"--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m",
+			"--tmpfs", "/run:rw,noexec,nosuid,nodev,size=16m",
+		)
 	}
 	if opts.DropCaps {
 		args = append(args, "--cap-drop=ALL")
@@ -96,7 +157,7 @@ func StartWithOptions(ctx context.Context, engine config.Engine, image string, o
 		args = append(args, "--cpus", opts.CPUs)
 	}
 	if opts.DataDir != "" {
-		args = append(args, "-v", opts.DataDir+":/data")
+		args = append(args, "--mount", fmt.Sprintf("type=bind,source=%s,target=/data", opts.DataDir))
 	}
 
 	switch engine {
@@ -112,7 +173,7 @@ func StartWithOptions(ctx context.Context, engine config.Engine, image string, o
 			"--env", "MYSQL_DATABASE="+dbName,
 		)
 	case config.EngineRedis:
-		// Redis in sandbox runs with no auth
+		// Redis in sandbox runs with no auth inside network=none
 	case config.EngineMongoDB:
 		args = append(args,
 			"--env", "MONGO_INITDB_ROOT_USERNAME="+dbUser,
@@ -128,6 +189,11 @@ func StartWithOptions(ctx context.Context, engine config.Engine, image string, o
 	}
 
 	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
+		// If docker run timed out or was cancelled after creating the container,
+		// ensure it is not left behind as an orphan.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = exec.CommandContext(cleanupCtx, "docker", "rm", "--force", "--volumes", name).Run()
+		cancel()
 		return nil, fmt.Errorf("start %s sandbox (%s): %w: %s", engine, image, err, strings.TrimSpace(string(out)))
 	}
 
@@ -146,9 +212,16 @@ func StartWithOptions(ctx context.Context, engine config.Engine, image string, o
 	return s, nil
 }
 
-// Stop destroys the container. Safe to call more than once.
+// Stop destroys the container and its anonymous volumes. Safe to call more than once.
 func (s *Sandbox) Stop() {
-	if s == nil || s.Name == "" {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	name := s.Name
+	s.Name = ""
+	s.mu.Unlock()
+	if name == "" {
 		return
 	}
 	// Uses a fresh context: teardown must still happen when the run was
@@ -156,13 +229,16 @@ func (s *Sandbox) Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	_ = exec.CommandContext(ctx, "docker", "rm", "--force", s.Name).Run()
-	s.Name = ""
+	_ = exec.CommandContext(ctx, "docker", "rm", "--force", "--volumes", name).Run()
 }
 
 // Exec runs a command inside the sandbox, optionally piping stdin into it.
 func (s *Sandbox) Exec(ctx context.Context, stdin string, args ...string) (string, error) {
-	full := append([]string{"exec", "--interactive", s.Name}, args...)
+	name := s.containerName()
+	if name == "" {
+		return "", fmt.Errorf("sandbox is not running")
+	}
+	full := append([]string{"exec", "--interactive", name}, args...)
 	cmd := exec.CommandContext(ctx, "docker", full...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
@@ -175,12 +251,65 @@ func (s *Sandbox) Exec(ctx context.Context, stdin string, args ...string) (strin
 	return string(out), nil
 }
 
+const maxExecOutputBytes = 4 * 1024 * 1024
+
+type cappedBuf struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuf) Write(p []byte) (int, error) {
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+// ExecOutput runs a command inside the sandbox with optional environment
+// variables (passed via docker exec -e) and returns stdout and stderr
+// separately so warnings on stderr never pollute query output.
+func (s *Sandbox) ExecOutput(ctx context.Context, stdin string, env []string, args ...string) (string, string, error) {
+	name := s.containerName()
+	if name == "" {
+		return "", "", fmt.Errorf("sandbox is not running")
+	}
+	full := []string{"exec", "--interactive"}
+	for _, kv := range env {
+		full = append(full, "-e", kv)
+	}
+	full = append(full, name)
+	full = append(full, args...)
+
+	cmd := exec.CommandContext(ctx, "docker", full...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	stdout := &cappedBuf{max: maxExecOutputBytes}
+	stderr := &cappedBuf{max: maxExecOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		combined := strings.TrimSpace(stderr.buf.String())
+		if combined == "" {
+			combined = strings.TrimSpace(stdout.buf.String())
+		}
+		return stdout.buf.String(), stderr.buf.String(), fmt.Errorf("%w: %s", err, combined)
+	}
+	return stdout.buf.String(), stderr.buf.String(), nil
+}
+
 // LogsTail fetches the last N lines of stdout/stderr from the sandbox container.
 func (s *Sandbox) LogsTail(ctx context.Context, lines int) string {
-	if s == nil || s.Name == "" || lines <= 0 {
+	name := s.containerName()
+	if name == "" || lines <= 0 {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, "docker", "logs", "--tail", fmt.Sprintf("%d", lines), s.Name)
+	cmd := exec.CommandContext(ctx, "docker", "logs", "--tail", fmt.Sprintf("%d", lines), name)
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return ""
@@ -189,18 +318,28 @@ func (s *Sandbox) LogsTail(ctx context.Context, lines int) string {
 }
 
 func (s *Sandbox) waitReady(ctx context.Context, readyTimeout time.Duration) error {
-	deadline := time.Now().Add(readyTimeout)
+	readyCtx, cancel := context.WithTimeout(ctx, readyTimeout)
+	defer cancel()
+
 	var lastErr error
 	consecutive := 0
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 
-	for time.Now().Before(deadline) {
+	for {
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		case <-readyCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("sandbox %s never became ready within %s: %w", s.Engine, readyTimeout, lastErr)
+		case <-timer.C:
 		}
 
-		if err := s.ping(ctx); err != nil {
+		probeCtx, probeCancel := context.WithTimeout(readyCtx, 10*time.Second)
+		err := s.ping(probeCtx)
+		probeCancel()
+		if err != nil {
 			lastErr = err
 			consecutive = 0
 		} else {
@@ -209,9 +348,8 @@ func (s *Sandbox) waitReady(ctx context.Context, readyTimeout time.Duration) err
 				return nil
 			}
 		}
-		time.Sleep(readyPollInterval)
+		timer.Reset(readyPollInterval)
 	}
-	return fmt.Errorf("sandbox %s never became ready within %s: %w", s.Engine, readyTimeout, lastErr)
 }
 
 // ping runs a real query rather than pg_isready/mysqladmin ping. Both
@@ -221,6 +359,7 @@ func (s *Sandbox) waitReady(ctx context.Context, readyTimeout time.Duration) err
 // restore then fails with a confusing "no such socket" error. Requiring a
 // real query to succeed readyStreak times in a row rides out that restart.
 func (s *Sandbox) ping(ctx context.Context) error {
+	var env []string
 	var args []string
 	switch s.Engine {
 	case config.EnginePostgres:
@@ -229,8 +368,9 @@ func (s *Sandbox) ping(ctx context.Context) error {
 			"--tuples-only", "--no-align", "--command", "SELECT 1",
 		}
 	case config.EngineMySQL:
+		env = []string{"MYSQL_PWD=" + dbPassword}
 		args = []string{
-			"mysql", "--user=root", "--password=" + dbPassword,
+			"mysql", "--user=root",
 			"--skip-column-names", "--batch", "--execute=SELECT 1", dbName,
 		}
 	case config.EngineRedis:
@@ -242,7 +382,7 @@ func (s *Sandbox) ping(ctx context.Context) error {
 		}
 	}
 
-	_, err := s.Exec(ctx, "", args...)
+	_, _, err := s.ExecOutput(ctx, "", env, args...)
 	return err
 }
 
@@ -283,19 +423,22 @@ func ReapOrphans(ctx context.Context, maxAge time.Duration) (int, error) {
 				}
 				// If createdAt timestamp is older than cutoff, or not recorded, reap it
 				if createdAtUnix == 0 || createdAtUnix < cutoffUnix {
-					_ = exec.CommandContext(ctx, "docker", "rm", "-f", id).Run()
-					reaped++
+					if rmErr := exec.CommandContext(ctx, "docker", "rm", "--force", "--volumes", id).Run(); rmErr == nil {
+						reaped++
+					}
 				}
 			}
 		}
 	}
 
-	// 2. Lingering sqlite temp files in os.TempDir()
-	matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "lazarus-sqlite-*"))
+	// 2. Lingering sqlite and redis temp artifacts in os.TempDir()
 	cutoff := time.Now().Add(-maxAge)
-	for _, m := range matches {
-		if info, err := os.Stat(m); err == nil && info.ModTime().Before(cutoff) {
-			_ = os.Remove(m)
+	for _, pat := range []string{"lazarus-sqlite-*", "lazarus-redis-*"} {
+		matches, _ := filepath.Glob(filepath.Join(os.TempDir(), pat))
+		for _, m := range matches {
+			if info, err := os.Stat(m); err == nil && info.ModTime().Before(cutoff) {
+				_ = os.RemoveAll(m)
+			}
 		}
 	}
 
@@ -310,7 +453,8 @@ type ResourceFootprint struct {
 
 // Footprint inspects the running container to measure peak/current RAM and database disk footprint.
 func (s *Sandbox) Footprint(ctx context.Context) (ResourceFootprint, error) {
-	if s == nil || s.Name == "" {
+	name := s.containerName()
+	if name == "" {
 		return ResourceFootprint{}, fmt.Errorf("sandbox is not running")
 	}
 
@@ -328,7 +472,7 @@ func (s *Sandbox) Footprint(ctx context.Context) (ResourceFootprint, error) {
 
 	// Fallback to docker stats if cgroup wasn't available inside container
 	if fp.PeakMemoryBytes == 0 {
-		out, err := exec.CommandContext(ctx, "docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", s.Name).Output()
+		out, err := exec.CommandContext(ctx, "docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", name).Output()
 		if err == nil {
 			statStr := strings.TrimSpace(string(out))
 			if idx := strings.Index(statStr, "/"); idx != -1 {
@@ -355,7 +499,11 @@ func (s *Sandbox) Footprint(ctx context.Context) (ResourceFootprint, error) {
 		targetDir = "/data"
 	}
 
-	duOut, err := s.Exec(ctx, "", "sh", "-c", fmt.Sprintf("du -sk %s 2>/dev/null || du -sk /data /var/lib/postgresql /var/lib/mysql /data/db 2>/dev/null", targetDir))
+	duScript := fmt.Sprintf(
+		`if [ -d %q ]; then du -sk %q 2>/dev/null; else for d in /data /var/lib/postgresql /var/lib/mysql /data/db; do [ -d "$d" ] && du -sk "$d" 2>/dev/null; done; fi`,
+		targetDir, targetDir,
+	)
+	duOut, err := s.Exec(ctx, "", "sh", "-c", duScript)
 	if err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(duOut), "\n") {
 			fields := strings.Fields(line)
@@ -398,16 +546,16 @@ func ParseSizeToBytes(s string) (int64, error) {
 		if strings.HasSuffix(lower, u.suffix) {
 			numStr := strings.TrimSpace(lower[:len(lower)-len(u.suffix)])
 			val, err := strconv.ParseFloat(numStr, 64)
-			if err != nil {
-				return 0, err
+			if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+				return 0, fmt.Errorf("invalid size value %q", s)
 			}
 			return int64(val * u.mult), nil
 		}
 	}
 
 	val, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("unrecognized size format %q: %w", s, err)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("unrecognized size format %q", s)
 	}
 	return val, nil
 }

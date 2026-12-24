@@ -1,5 +1,5 @@
 name: 'Lazarus Backup Restoration Verification'
-description: 'Automated database backup restoration drill runner for PostgreSQL, MySQL, SQLite, and Redis'
+description: 'Automated database backup restoration drill runner for PostgreSQL, MySQL, SQLite, Redis, and MongoDB'
 author: 'qscgy5713'
 
 branding:
@@ -15,8 +15,12 @@ inputs:
     description: 'Verify only a single target database (default: verify all)'
     required: false
     default: ''
+  tag:
+    description: 'Verify only targets matching this tag'
+    required: false
+    default: ''
   version:
-    description: 'Lazarus release version to use (e.g. v1.0.0 or latest)'
+    description: 'Lazarus release version to use (e.g. v1.0.0, latest, or source)'
     required: false
     default: 'latest'
   webhook-url:
@@ -31,6 +35,10 @@ inputs:
     description: 'Passphrase for decrypting GPG encrypted backup archives'
     required: false
     default: ''
+  age-identity:
+    description: 'Age private identity key for decrypting .age backup archives'
+    required: false
+    default: ''
 
 outputs:
   passed:
@@ -42,48 +50,127 @@ runs:
   steps:
     - name: Download or build Lazarus binary
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_VERSION: ${{ inputs.version }}
       run: |
-        if command -v lazarus &> /dev/null; then
-          echo "Lazarus already installed at $(which lazarus)"
+        set -euo pipefail
+        if command -v lazarus >/dev/null 2>&1; then
+          echo "Lazarus already installed at $(command -v lazarus)"
           exit 0
         fi
 
-        # Download from releases or build with go if Go is available
-        if command -v go &> /dev/null; then
-          echo "Building Lazarus from source..."
-          go build -o /usr/local/bin/lazarus "${{ github.action_path }}/cmd/lazarus"
-        else
-          ARCH="amd64"
-          case "$(uname -m)" in
-            aarch64|arm64) ARCH="arm64" ;;
-            x86_64|amd64)  ARCH="amd64" ;;
-          esac
+        INSTALL_DIR="${RUNNER_TEMP:-/tmp}/lazarus-bin"
+        mkdir -p "$INSTALL_DIR"
+        echo "$INSTALL_DIR" >> "$GITHUB_PATH"
 
-          OS="linux"
-          if [[ "$OSTYPE" == "darwin"* ]]; then OS="darwin"; fi
-
-          VER="${{ inputs.version }}"
-          if [ -z "$VER" ] || [ "$VER" = "latest" ]; then
-            URL="https://github.com/qscgy5713/Lazarus/releases/latest/download/Lazarus_${OS}_${ARCH}.tar.gz"
-          else
-            URL="https://github.com/qscgy5713/Lazarus/releases/download/${VER}/Lazarus_${OS}_${ARCH}.tar.gz"
+        build_from_source() {
+          if ! command -v go >/dev/null 2>&1; then
+            echo "Error: Go toolchain is required to build Lazarus from source (use actions/setup-go or specify a released version)." >&2
+            exit 1
           fi
+          echo "Building Lazarus from source..."
+          (cd "$ACTION_PATH" && go build -o "$INSTALL_DIR/lazarus" ./cmd/lazarus)
+        }
 
-          echo "Downloading Lazarus binary from $URL..."
-          curl -sSL "$URL" | tar -xz -C /usr/local/bin lazarus || true
+        if [ "$INPUT_VERSION" = "source" ]; then
+          build_from_source
+          exit 0
         fi
+
+        case "$(uname -m)" in
+          aarch64|arm64) ARCH="arm64" ;;
+          x86_64|amd64)  ARCH="amd64" ;;
+          *)
+            echo "Unsupported architecture: $(uname -m)" >&2
+            exit 1
+            ;;
+        esac
+
+        case "$(uname -s)" in
+          Linux)  OS="linux" ;;
+          Darwin) OS="darwin" ;;
+          *)
+            echo "Unsupported operating system: $(uname -s)" >&2
+            exit 1
+            ;;
+        esac
+
+        TAG="$INPUT_VERSION"
+        if [ -z "$TAG" ] || [ "$TAG" = "latest" ]; then
+          # Resolve latest release via redirect URL (avoids GitHub REST API 60 req/hr rate limit).
+          EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/qscgy5713/Lazarus/releases/latest" 2>/dev/null || true)"
+          if [[ "$EFFECTIVE_URL" == */releases/tag/* ]]; then
+            TAG="${EFFECTIVE_URL##*/releases/tag/}"
+            TAG="${TAG%%\?*}"
+          else
+            echo "No published release found; falling back to building from source..."
+            build_from_source
+            exit 0
+          fi
+        fi
+
+        if [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          TAG="v${TAG}"
+        fi
+        if [[ ! "$TAG" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
+          echo "Invalid version tag: ${TAG}" >&2
+          exit 1
+        fi
+
+        VER_NO_V="${TAG#v}"
+        ARCHIVE="Lazarus_${VER_NO_V}_${OS}_${ARCH}.tar.gz"
+        BASE_URL="https://github.com/qscgy5713/Lazarus/releases/download/${TAG}"
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+
+        echo "Downloading ${ARCHIVE} (${TAG})..."
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+        curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
+
+        EXPECTED_LINE="$(grep -F "  ${ARCHIVE}" "${TMP_DIR}/checksums.txt" || true)"
+        if [ -z "$EXPECTED_LINE" ]; then
+          echo "Checksum entry for ${ARCHIVE} not found in checksums.txt" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          (cd "$TMP_DIR" && printf '%s\n' "$EXPECTED_LINE" | sha256sum -c -)
+        elif command -v shasum >/dev/null 2>&1; then
+          (cd "$TMP_DIR" && printf '%s\n' "$EXPECTED_LINE" | shasum -a 256 -c -)
+        else
+          echo "Neither sha256sum nor shasum is available to verify archive checksum" >&2
+          exit 1
+        fi
+
+        tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$INSTALL_DIR" lazarus
+        chmod +x "${INSTALL_DIR}/lazarus"
 
     - name: Execute Backup Restoration Drill
       id: run-lazarus
       shell: bash
       env:
-        LAZARUS_WEBHOOK_URL: ${{ inputs.webhook-url }}
-        LAZARUS_API_KEY: ${{ inputs.api-key }}
-        LAZARUS_GPG_PASSPHRASE: ${{ inputs.gpg-passphrase }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_WEBHOOK_URL: ${{ inputs.webhook-url }}
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_GPG_PASSPHRASE: ${{ inputs.gpg-passphrase }}
+        INPUT_AGE_IDENTITY: ${{ inputs.age-identity }}
       run: |
-        ARGS=(--config "${{ inputs.config }}")
-        if [ -n "${{ inputs.target }}" ]; then
-          ARGS+=(--target "${{ inputs.target }}")
+        set -euo pipefail
+        # Only override LAZARUS_* when the action input is explicitly set,
+        # preserving job-level environment variables otherwise.
+        if [ -n "$INPUT_WEBHOOK_URL" ]; then export LAZARUS_WEBHOOK_URL="$INPUT_WEBHOOK_URL"; fi
+        if [ -n "$INPUT_API_KEY" ]; then export LAZARUS_API_KEY="$INPUT_API_KEY"; fi
+        if [ -n "$INPUT_GPG_PASSPHRASE" ]; then export LAZARUS_GPG_PASSPHRASE="$INPUT_GPG_PASSPHRASE"; fi
+        if [ -n "$INPUT_AGE_IDENTITY" ]; then export LAZARUS_AGE_IDENTITY="$INPUT_AGE_IDENTITY"; fi
+
+        ARGS=(--config "$INPUT_CONFIG")
+        if [ -n "$INPUT_TARGET" ]; then
+          ARGS+=(--target "$INPUT_TARGET")
+        fi
+        if [ -n "$INPUT_TAG" ]; then
+          ARGS+=(--tag "$INPUT_TAG")
         fi
 
         echo "Running: lazarus ${ARGS[*]}"

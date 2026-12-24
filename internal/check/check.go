@@ -8,6 +8,7 @@ package check
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -127,6 +128,9 @@ func evaluatePattern(raw string, c config.Check) (bool, string) {
 }
 
 func evaluate(value int64, c config.Check) (bool, string) {
+	if c.Equal == nil && c.Min == nil && c.Max == nil {
+		return false, "no numeric expectation configured"
+	}
 	switch {
 	case c.Equal != nil && value != *c.Equal:
 		return false, fmt.Sprintf("got %d, want exactly %d", value, *c.Equal)
@@ -138,7 +142,53 @@ func evaluate(value int64, c config.Check) (bool, string) {
 	return true, ""
 }
 
+// splitRedisArgs splits a Redis command line preserving single/double quoted arguments.
+func splitRedisArgs(cmd string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	var quote rune
+	inToken := false
+	for i := 0; i < len(cmd); i++ {
+		ch := rune(cmd[i])
+		if quote != 0 {
+			if ch == '\\' && quote == '"' && i+1 < len(cmd) {
+				i++
+				cur.WriteByte(cmd[i])
+				continue
+			}
+			if ch == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteRune(ch)
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			quote = ch
+			inToken = true
+		case ' ', '\t', '\r', '\n':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteRune(ch)
+			inToken = true
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated quote in redis command")
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
 func query(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, sql string) (string, error) {
+	var env []string
 	var args []string
 	switch engine {
 	case config.EnginePostgres:
@@ -151,23 +201,29 @@ func query(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, sql s
 			"--command", sql,
 		}
 	case config.EngineMySQL:
+		env = []string{"MYSQL_PWD=" + sandbox.Password()}
 		args = []string{
 			"mysql",
 			"--user=root",
-			"--password=" + sandbox.Password(),
 			"--skip-column-names", "--batch",
 			"--execute=" + sql,
 			sandbox.DBName(),
 		}
 	case config.EngineRedis:
-		parts := strings.Fields(sql)
+		parts, err := splitRedisArgs(sql)
+		if err != nil {
+			return "", err
+		}
 		if len(parts) == 0 {
 			return "", fmt.Errorf("empty redis command")
 		}
-		args = append([]string{"redis-cli"}, parts...)
+		if strings.HasPrefix(parts[0], "-") {
+			return "", fmt.Errorf("invalid redis command %q: must not start with '-'", parts[0])
+		}
+		args = append([]string{"redis-cli", "--raw"}, parts...)
 	case config.EngineMongoDB:
-		expr := strings.TrimSpace(sql)
-		evalCode := fmt.Sprintf("const db = db.getSiblingDB('%s'); print(%s)", sandbox.DBName(), expr)
+		expr := strings.TrimRight(strings.TrimSpace(sql), "; \t\r\n")
+		evalCode := fmt.Sprintf("db = db.getSiblingDB('%s'); print(%s)", sandbox.DBName(), expr)
 		args = []string{
 			"mongosh",
 			"--username", sandbox.User(),
@@ -180,12 +236,18 @@ func query(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, sql s
 		return "", fmt.Errorf("unsupported engine %q", engine)
 	}
 
-	out, err := sb.Exec(ctx, "", args...)
+	out, _, err := sb.ExecOutput(ctx, "", env, args...)
 	if err != nil {
 		return "", fmt.Errorf("query failed: %w", err)
 	}
 	if engine == config.EngineMySQL {
 		out = StripMySQLPasswordWarning(out)
+	}
+	if engine == config.EngineRedis {
+		trimmed := strings.TrimSpace(out)
+		if strings.HasPrefix(trimmed, "(error) ") || strings.HasPrefix(trimmed, "ERR ") || strings.HasPrefix(trimmed, "WRONGTYPE ") {
+			return "", fmt.Errorf("redis error: %s", trimmed)
+		}
 	}
 	return out, nil
 }
@@ -247,11 +309,14 @@ func EvaluateRPO(raw string, c config.Check) (bool, time.Duration, string) {
 		return false, 0, fmt.Sprintf("invalid timestamp for RPO check: %v", err)
 	}
 	now := time.Now().UTC()
+	// Reject implausibly far-future timestamps (e.g. misparsed epoch units or
+	// corrupted clocks) instead of silently passing with lag=0.
+	if tRecord.After(now.Add(5 * time.Minute)) {
+		return false, 0, fmt.Sprintf("invalid timestamp for RPO check: %s is in the future", tRecord.Format(time.RFC3339))
+	}
 	var lag time.Duration
 	if now.After(tRecord) {
 		lag = now.Sub(tRecord)
-	} else {
-		lag = 0
 	}
 	if lag > c.MaxRPO {
 		return false, lag, fmt.Sprintf("RPO exceeded: latest record timestamp %s is %s ago, exceeds max_rpo %s",
@@ -269,21 +334,39 @@ func ParseTimestamp(raw string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("empty timestamp string")
 	}
 
-	// 1. Check if it's a numeric Unix epoch
+	// 1. Check if it's a numeric Unix epoch (seconds, ms, us, or ns)
 	if val, err := strconv.ParseInt(cleaned, 10, 64); err == nil {
-		if val > 100000000000 { // milliseconds
-			return time.UnixMilli(val).UTC(), nil
+		if val < 0 {
+			return time.Time{}, fmt.Errorf("negative unix epoch %d", val)
 		}
-		return time.Unix(val, 0).UTC(), nil
+		switch {
+		case val >= 1e17: // nanoseconds
+			return time.Unix(0, val).UTC(), nil
+		case val >= 1e14: // microseconds
+			return time.UnixMicro(val).UTC(), nil
+		case val >= 1e11: // milliseconds
+			return time.UnixMilli(val).UTC(), nil
+		default: // seconds
+			return time.Unix(val, 0).UTC(), nil
+		}
+	}
+	if fval, err := strconv.ParseFloat(cleaned, 64); err == nil && !math.IsNaN(fval) && !math.IsInf(fval, 0) && fval >= 0 && fval < 1e11 {
+		sec := int64(fval)
+		nsec := int64((fval - float64(sec)) * 1e9)
+		return time.Unix(sec, nsec).UTC(), nil
 	}
 
-	// 2. Common SQL and ISO time formats
+	// 2. Common SQL and ISO time formats (including Postgres TIMESTAMPTZ with
+	// fractional seconds and two-digit timezone offset like +00).
 	layouts := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
 		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05.999999999Z07:00",
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05.999999-07:00",
+		"2006-01-02 15:04:05.999999-07",
 		"2006-01-02 15:04:05.999999",
 		"2006-01-02 15:04:05-07:00",
 		"2006-01-02 15:04:05-07",
@@ -299,9 +382,6 @@ func ParseTimestamp(raw string) (time.Time, error) {
 
 	for _, layout := range layouts {
 		if t, err := time.Parse(layout, cleaned); err == nil {
-			return t.UTC(), nil
-		}
-		if t, err := time.ParseInLocation(layout, cleaned, time.Local); err == nil {
 			return t.UTC(), nil
 		}
 	}

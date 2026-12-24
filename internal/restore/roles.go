@@ -3,6 +3,8 @@ package restore
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"regexp"
@@ -22,43 +24,99 @@ import (
 // pg_restore avoids this with --no-owner; psql has no equivalent, and
 // stripping the statements from the stream would mean rewriting the dump
 // rather than replaying it faithfully.
-var roleReferencePatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\bOWNER\s+TO\s+"?([A-Za-z_][A-Za-z0-9_$-]*)"?`),
-	regexp.MustCompile(`(?i)\bGRANT\b.*\bTO\s+"?([A-Za-z_][A-Za-z0-9_$-]*)"?`),
-	regexp.MustCompile(`(?i)\bSESSION\s+AUTHORIZATION\s+"?([A-Za-z_][A-Za-z0-9_$-]*)"?`),
-}
+var (
+	ownerToRe       = regexp.MustCompile(`(?i)\bOWNER\s+TO\s+("((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_$-]*))`)
+	sessionAuthRe   = regexp.MustCompile(`(?i)\bSESSION\s+AUTHORIZATION\s+("((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_$-]*))`)
+	grantToClause   = regexp.MustCompile(`(?i)\bGRANT\b.*?\bTO\s+([^;]+)`)
+	roleTokenRe     = regexp.MustCompile(`^(?:"((?:[^"]|"")+)"|([A-Za-z_][A-Za-z0-9_$-]*))`)
+	copyFromStdinRe = regexp.MustCompile(`(?i)^\s*COPY\b.*\bFROM\s+stdin\s*;\s*$`)
+)
 
 // Roles that always exist or aren't real grantees.
 var notRealRoles = map[string]bool{
 	"public":       true,
 	"current_user": true,
 	"session_user": true,
+	"current_role": true,
 	"none":         true,
 }
 
 // maxRoleScanLine caps how much of any single line is kept in memory to test
-// against the role patterns. A line this long is a COPY data row, never one
-// of the short DDL statements being searched for, so the excess is simply
-// not inspected — the alternative, using bufio.Scanner and giving up the
-// instant one line is too long, silently stops scanning everything after
-// it, including the GRANT statements pg_dump writes at the very end of the
-// file. That would mean a single wide row makes ensureRoles miss a role a
-// perfectly good backup actually needs.
+// against the role patterns.
 const maxRoleScanLine = 1024 * 1024
+
+// maxPGIdentBytes is PostgreSQL's NAMEDATALEN - 1.
+const maxPGIdentBytes = 63
 
 // scanRoles streams r looking for roles the dump expects to exist.
 func scanRoles(r io.Reader) []string {
 	found := map[string]bool{}
+	addRole := func(quoted, unquoted string) {
+		var name string
+		if quoted != "" {
+			name = strings.ReplaceAll(quoted, `""`, `"`)
+		} else {
+			// PostgreSQL folds unquoted identifiers to lower case.
+			name = strings.ToLower(unquoted)
+		}
+		if name == "" || len(name) > maxPGIdentBytes {
+			return
+		}
+		if notRealRoles[strings.ToLower(name)] {
+			return
+		}
+		found[name] = true
+	}
 
 	br := bufio.NewReaderSize(r, 64*1024)
+	inCopy := false
 	for {
 		line, err := readLine(br)
-		if line != "" && (strings.Contains(line, "OWNER") || strings.Contains(line, "GRANT") || strings.Contains(line, "AUTHORIZATION")) {
-			for _, pattern := range roleReferencePatterns {
-				for _, match := range pattern.FindAllStringSubmatch(line, -1) {
-					role := match[1]
-					if !notRealRoles[strings.ToLower(role)] {
-						found[role] = true
+		if inCopy {
+			if line == `\.` {
+				inCopy = false
+			}
+			if err != nil {
+				break
+			}
+			continue
+		}
+
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "--") {
+			if copyFromStdinRe.MatchString(trimmed) {
+				inCopy = true
+			} else {
+				upper := strings.ToUpper(trimmed)
+				if strings.Contains(upper, "OWNER") {
+					for _, m := range ownerToRe.FindAllStringSubmatch(trimmed, -1) {
+						addRole(m[2], m[3])
+					}
+				}
+				if strings.Contains(upper, "AUTHORIZATION") {
+					for _, m := range sessionAuthRe.FindAllStringSubmatch(trimmed, -1) {
+						addRole(m[2], m[3])
+					}
+				}
+				if strings.Contains(upper, "GRANT") {
+					for _, m := range grantToClause.FindAllStringSubmatch(trimmed, -1) {
+						grantees := m[1]
+						// Strip trailing WITH GRANT OPTION / GRANTED BY ...
+						if idx := strings.Index(strings.ToUpper(grantees), " WITH "); idx != -1 {
+							grantees = grantees[:idx]
+						}
+						if idx := strings.Index(strings.ToUpper(grantees), " GRANTED BY "); idx != -1 {
+							grantees = grantees[:idx]
+						}
+						for _, part := range strings.Split(grantees, ",") {
+							p := strings.TrimSpace(part)
+							p = strings.TrimPrefix(p, "GROUP ")
+							p = strings.TrimPrefix(p, "group ")
+							p = strings.TrimSpace(p)
+							if rm := roleTokenRe.FindStringSubmatch(p); len(rm) == 3 {
+								addRole(rm[1], rm[2])
+							}
+						}
 					}
 				}
 			}
@@ -77,13 +135,7 @@ func scanRoles(r io.Reader) []string {
 }
 
 // readLine returns the next line from br, trimmed of its terminator, capped
-// at maxRoleScanLine bytes. Unlike bufio.Scanner, it never gives up when a
-// line runs past that cap: it keeps reading (and discarding the overflow)
-// until it actually reaches the line's end, so the reader stays in sync and
-// every later line is still scanned. The returned error is nil for a
-// complete line, or the error that ended the read (io.EOF included) — in
-// which case line may still hold a final, unterminated fragment worth
-// checking before the caller stops.
+// at maxRoleScanLine bytes.
 func readLine(br *bufio.Reader) (string, error) {
 	var line []byte
 	for {
@@ -106,22 +158,35 @@ func readLine(br *bufio.Reader) (string, error) {
 	}
 }
 
+func randomDollarTag() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "$lz_" + hex.EncodeToString(b) + "$"
+}
+
+func quotePGLiteral(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func quotePGIdent(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
 // ensureRoles creates any of roles that don't already exist in the sandbox.
 func ensureRoles(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, roles []string) error {
 	if engine != config.EnginePostgres || len(roles) == 0 {
 		return nil
 	}
 
+	tag := randomDollarTag()
 	var sql strings.Builder
 	for _, role := range roles {
-		// Roles are matched from a strict identifier pattern, so they can't
-		// carry quotes or statement terminators into here.
-		fmt.Fprintf(&sql, `DO $lazarus$ BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '%s') THEN
-    CREATE ROLE "%s";
-  END IF;
-END $lazarus$;
-`, role, role)
+		// Ensure random tag never collides with the role name itself.
+		for strings.Contains(role, tag) {
+			tag = randomDollarTag()
+		}
+		fmt.Fprintf(&sql, "DO %s BEGIN\n  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = %s) THEN\n    CREATE ROLE %s;\n  END IF;\nEND %s;\n",
+			tag, quotePGLiteral(role), quotePGIdent(role), tag)
 	}
 
 	_, err := sb.Exec(ctx, sql.String(),

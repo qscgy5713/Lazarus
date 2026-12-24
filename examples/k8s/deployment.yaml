@@ -17,15 +17,24 @@ spec:
       labels:
         app.kubernetes.io/name: lazarus-server
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
         fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: lazarus-server
-          image: ghcr.io/qscgy5713/lazarus-server:latest
+          # Pin an immutable release tag or image digest in production (semver without 'v').
+          image: ghcr.io/qscgy5713/lazarus-server:1.0.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           args:
             - "-addr"
             - ":8080"
@@ -38,11 +47,19 @@ spec:
               containerPort: 8080
               protocol: TCP
           env:
-            - name: SERVER_API_KEY
+            # Fail closed: require lazarus-secret to exist so the control plane
+            # never silently boots in open/unauthenticated admin mode.
+            - name: ADMIN_KEY
               valueFrom:
                 secretKeyRef:
                   name: lazarus-secret
-                  key: api-key
+                  key: admin-key
+                  optional: false
+            - name: VIEWER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lazarus-secret
+                  key: viewer-key
                   optional: true
             - name: ALERT_WEBHOOK_URL
               valueFrom:

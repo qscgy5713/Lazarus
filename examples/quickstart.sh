@@ -15,16 +15,18 @@ if ! command -v sqlite3 &> /dev/null; then
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lazarus-demo-XXXXXX")"
+LAZARUS_BIN=""
 cleanup() {
     rm -rf "${TMP_DIR}"
-    if [[ -n "${LAZARUS_BIN}" && "${LAZARUS_BIN}" == *"/lazarus-bin-"* ]]; then
+    if [[ -n "${LAZARUS_BIN:-}" && "${LAZARUS_BIN}" == *"/lazarus-bin-"* ]]; then
         rm -f "${LAZARUS_BIN}"
     fi
 }
-trap cleanup EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 # Find lazarus binary or build on the fly
-LAZARUS_BIN=""
 if [ -x "${ROOT_DIR}/lazarus" ]; then
     LAZARUS_BIN="${ROOT_DIR}/lazarus"
 elif command -v lazarus &> /dev/null; then
@@ -32,7 +34,7 @@ elif command -v lazarus &> /dev/null; then
 elif command -v go &> /dev/null; then
     echo "==> Compiling temporary lazarus binary..."
     LAZARUS_BIN="$(mktemp "${TMPDIR:-/tmp}/lazarus-bin-XXXXXX")"
-    go build -o "${LAZARUS_BIN}" "${ROOT_DIR}/cmd/lazarus"
+    (cd "${ROOT_DIR}" && go build -o "${LAZARUS_BIN}" ./cmd/lazarus)
 else
     echo "Error: lazarus binary not found. Please run 'make build' first." >&2
     exit 1
@@ -74,7 +76,7 @@ EOF
 echo "==> Running Lazarus verification against simulated backup..."
 echo ""
 
-"${LAZARUS_BIN}" --config "${CONFIG_PATH}"
+env -u LAZARUS_WEBHOOK_URL -u LAZARUS_API_KEY "${LAZARUS_BIN}" --config "${CONFIG_PATH}"
 
 echo ""
 echo "=========================================================="

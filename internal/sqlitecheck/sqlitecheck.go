@@ -6,18 +6,60 @@
 package sqlitecheck
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 
 	"lazarus/internal/backup"
 	"lazarus/internal/check"
 	"lazarus/internal/config"
 	"lazarus/internal/decrypt"
 )
+
+var sqliteMagic = []byte("SQLite format 3\x00")
+
+var (
+	sqliteSafeOnce      sync.Once
+	sqliteSupportsSafe  bool
+	sqliteAttachPattern = regexp.MustCompile(`(?i)\bATTACH\s+`)
+)
+
+// SupportsSafeFlag reports whether the installed sqlite3 CLI supports -safe.
+func SupportsSafeFlag() bool {
+	sqliteSafeOnce.Do(func() {
+		out, _ := exec.Command("sqlite3", "-help").CombinedOutput()
+		sqliteSupportsSafe = strings.Contains(string(out), "-safe")
+	})
+	return sqliteSupportsSafe
+}
+
+// QueryReadOnly runs a single read-only SQL query against a SQLite database
+// file with dot-command/ATTACH blocking, -readonly, -init os.DevNull, and -safe.
+func QueryReadOnly(ctx context.Context, path, sql string) (string, error) {
+	return query(ctx, path, sql)
+}
+
+// validateReadOnlySQL blocks SQLite CLI dot-commands (e.g. .shell, .load,
+// .output) and ATTACH statements that could execute commands or write files
+// on the host when querying a backup with sqlite3.
+func validateReadOnlySQL(sql string) error {
+	for _, line := range strings.Split(sql, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), ".") {
+			return fmt.Errorf("sqlite check query must not contain dot-commands")
+		}
+	}
+	if sqliteAttachPattern.MatchString(sql) {
+		return fmt.Errorf("sqlite check query must not contain ATTACH statements")
+	}
+	return nil
+}
 
 // Prepare copies file into a throwaway temp file — decrypting it first if
 // it's GPG/AGE-encrypted, then decompressing if it's compressed — and returns
@@ -29,63 +71,87 @@ func Prepare(ctx context.Context, file *backup.File, gpgPassphrase string) (stri
 // PrepareWithOptions extracts and decrypts a SQLite backup using GPG or Age identity.
 func PrepareWithOptions(ctx context.Context, file *backup.File, gpgPassphrase, ageIdentity string) (string, func(), error) {
 	srcPath := file.Path
-	var cleanups []func()
-	cleanupAll := func() {
-		for i := len(cleanups) - 1; i >= 0; i-- {
-			cleanups[i]()
-		}
-	}
-
 	if file.Encrypted {
-		decryptedPath, cleanup, err := decrypt.DecryptWithOptions(ctx, srcPath, gpgPassphrase, ageIdentity)
+		decryptedPath, cleanupDecrypt, err := decrypt.DecryptWithOptions(ctx, srcPath, gpgPassphrase, ageIdentity)
 		if err != nil {
 			return "", nil, err
 		}
+		// Remove intermediate decrypted plaintext immediately after copying.
+		defer cleanupDecrypt()
 		srcPath = decryptedPath
-		cleanups = append(cleanups, cleanup)
 	}
 
 	src, err := os.Open(srcPath)
 	if err != nil {
-		cleanupAll()
 		return "", nil, fmt.Errorf("open backup %q: %w", srcPath, err)
 	}
 	defer src.Close()
 
 	decomp, err := file.OpenDecompressor(src)
 	if err != nil {
-		cleanupAll()
 		return "", nil, err
 	}
-	defer decomp.Close()
-	reader := decomp
 
-	tmp, err := os.CreateTemp("", "lazarus-sqlite-*.db")
+	// Use a dedicated temp directory so cleanup also removes any -wal, -shm,
+	// or -journal sidecar files created when sqlite3 opens the database.
+	tmpDir, err := os.MkdirTemp("", "lazarus-sqlite-*")
 	if err != nil {
-		cleanupAll()
+		_ = decomp.Close()
+		return "", nil, fmt.Errorf("create temp dir: %w", err)
+	}
+	tmpCleanup := func() { _ = os.RemoveAll(tmpDir) }
+
+	tmpPath := filepath.Join(tmpDir, "backup.db")
+	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = decomp.Close()
+		tmpCleanup()
 		return "", nil, fmt.Errorf("create temp file: %w", err)
 	}
-	tmpCleanup := func() { os.Remove(tmp.Name()) }
 
-	if _, err := io.Copy(tmp, reader); err != nil {
-		tmp.Close()
+	if _, err := io.Copy(tmp, decomp); err != nil {
+		_ = tmp.Close()
+		_ = decomp.Close()
 		tmpCleanup()
-		cleanupAll()
 		return "", nil, fmt.Errorf("copy backup into place: %w", err)
+	}
+	if err := decomp.Close(); err != nil {
+		_ = tmp.Close()
+		tmpCleanup()
+		return "", nil, fmt.Errorf("finish decompressing backup: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		tmpCleanup()
-		cleanupAll()
 		return "", nil, fmt.Errorf("close temp file: %w", err)
 	}
 
-	return tmp.Name(), func() { tmpCleanup(); cleanupAll() }, nil
+	return tmpPath, tmpCleanup, nil
 }
 
 // IntegrityCheck runs SQLite's own structural check. A file that isn't
-// really a SQLite database, or one that's truncated or corrupted, is caught
-// here before any configured check even runs.
+// really a SQLite database, or one that's empty, truncated or corrupted, is
+// caught here before any configured check even runs.
 func IntegrityCheck(ctx context.Context, path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("integrity check: stat %q: %w", path, err)
+	}
+	// A 0-byte file is treated by sqlite3 as a brand new empty database and
+	// would falsely return "ok" for PRAGMA integrity_check.
+	if info.Size() < 100 {
+		return fmt.Errorf("integrity check failed: file is empty or too small (%d bytes) to be a valid SQLite database", info.Size())
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("integrity check: open %q: %w", path, err)
+	}
+	hdr := make([]byte, len(sqliteMagic))
+	n, readErr := io.ReadFull(f, hdr)
+	_ = f.Close()
+	if readErr != nil || n < len(sqliteMagic) || !bytes.Equal(hdr, sqliteMagic) {
+		return fmt.Errorf("integrity check failed: file does not have a valid SQLite 3 header")
+	}
+
 	out, err := query(ctx, path, "PRAGMA integrity_check;")
 	if err != nil {
 		return fmt.Errorf("integrity check: %w", err)
@@ -147,7 +213,16 @@ func runCheck(ctx context.Context, path string, c config.Check) check.Result {
 }
 
 func query(ctx context.Context, path, sql string) (string, error) {
-	cmd := exec.CommandContext(ctx, "sqlite3", "-batch", "-noheader", path, sql)
+	if err := validateReadOnlySQL(sql); err != nil {
+		return "", err
+	}
+	args := []string{"-batch", "-noheader", "-readonly", "-init", os.DevNull}
+	if SupportsSafeFlag() {
+		args = append(args, "-safe")
+	}
+	args = append(args, "--", path, sql)
+
+	cmd := exec.CommandContext(ctx, "sqlite3", args...)
 	out, err := cmd.CombinedOutput()
 	output := strings.TrimSpace(string(out))
 	if err != nil {

@@ -523,9 +523,14 @@
     }
 
     function updateExportLinks() {
+      const qs = currentTag ? '?tag=' + encodeURIComponent(currentTag) : '';
       const csvBtn = document.getElementById('exportCSVBtn');
       if (csvBtn) {
-        csvBtn.href = '/api/v1/export/csv' + (currentTag ? '?tag=' + encodeURIComponent(currentTag) : '');
+        csvBtn.href = '/api/v1/export/csv' + qs;
+      }
+      const pdfBtn = document.getElementById('exportPDFBtn');
+      if (pdfBtn) {
+        pdfBtn.href = '/api/v1/export/certificate.pdf' + qs;
       }
     }
 
@@ -551,7 +556,12 @@
         ]);
         if ([sumRes, tgtRes, repRes, dailyRes].some(r => r.status === 401)) {
           // Auth is configured and this browser has no valid token yet.
-          openAuthModal();
+          // Only open the modal if it isn't already open so periodic refreshes
+          // don't clear the key input while the user is typing.
+          const modal = document.getElementById('authModal');
+          if (modal && modal.classList.contains('hidden')) {
+            openAuthModal();
+          }
           return;
         }
         const summary = await sumRes.json();
@@ -581,7 +591,7 @@
         const w = 500, h = 90, pad = 8;
         const maxTotal = Math.max(...metrics.map(m => m.total_drills), 1);
         const barWidth = 10;
-        const gap = (w - pad * 2 - (metrics.length * barWidth)) / (metrics.length - 1);
+        const gap = metrics.length > 1 ? (w - pad * 2 - (metrics.length * barWidth)) / (metrics.length - 1) : 0;
 
         let bars = '';
         metrics.forEach((m, idx) => {
@@ -615,7 +625,7 @@
         const w = 500, h = 90, pad = 10;
         const restores = metrics.map(m => m.avg_restore_ms);
         const maxVal = Math.max(...restores, 1000);
-        const step = (w - pad * 2) / (metrics.length - 1);
+        const step = metrics.length > 1 ? (w - pad * 2) / (metrics.length - 1) : 0;
 
         const pts = metrics.map((m, idx) => {
           const x = pad + idx * step;
@@ -699,28 +709,36 @@
       let failed = 0;
       let overdue = 0;
       let muted = 0;
+      let slaPassed = 0;
       let totalDrills = 0;
       let totalRestoreMs = 0;
       let restoreCount = 0;
+      const cutoff30d = Date.now() - 30 * 24 * 60 * 60 * 1000;
 
       targets.forEach(t => {
-        if (t.muted) muted++;
-        if (t.status === 'HEALTHY' || t.status === 'VERIFIED') healthy++;
-        else if (t.status === 'FAILED') failed++;
-        else if (t.status === 'OVERDUE') overdue++;
+        const st = (t.status || '').toLowerCase();
+        if (t.muted || st === 'muted') muted++;
+        else if (st === 'healthy' || st === 'verified') healthy++;
+        else if (st === 'failed') failed++;
+        else if (st === 'overdue') overdue++;
 
-        if (t.history && t.history.length > 0) {
-          totalDrills += t.history.length;
-          t.history.forEach(h => {
+        if (t.sla_passed) slaPassed++;
+
+        const hist = t.recent_history || [];
+        hist.forEach(h => {
+          const ts = h.drilled_at ? Date.parse(h.drilled_at) : 0;
+          if (!ts || ts >= cutoff30d) {
+            totalDrills++;
             if (h.restore_ms && h.restore_ms > 0) {
               totalRestoreMs += h.restore_ms;
               restoreCount++;
             }
-          });
-        }
+          }
+        });
       });
 
-      const sla = total > 0 ? (healthy / total) * 100 : 100;
+      const eligible = total - muted;
+      const sla = eligible > 0 ? (slaPassed / eligible) * 100 : 0;
       const avgRestore = restoreCount > 0 ? (totalRestoreMs / restoreCount) : 0;
 
       return {
@@ -1389,7 +1407,11 @@
     }
 
     async function clearAuthToken() {
-      await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
+      await fetch('/api/v1/auth/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-Lazarus-CSRF': '1' }
+      });
       closeAuthModal();
       refreshAll();
     }
@@ -1501,8 +1523,8 @@
     function formatBytes(bytes) {
       if (!bytes || bytes <= 0) return '0 B';
       const k = 1024;
-      const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-      const i = Math.floor(Math.log(bytes) / Math.log(k));
+      const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+      const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
       return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
     }
 

@@ -52,16 +52,16 @@ notify:
 
 # Control Plane & Distributed Worker Orchestration Settings:
 #
-# 1. Run Control Plane Server with RBAC:
-#    lazarus-server --addr=:8080 --admin-key="secret-admin" --viewer-key="secret-viewer" \
-#      --users-file=users.yml --retention=9600h --lease-timeout=2h
+# 1. Run Control Plane Server with RBAC (pass keys via env vars, not CLI flags):
+#    ADMIN_KEY="secret-admin" VIEWER_KEY="secret-viewer" \
+#      lazarus-server --addr=127.0.0.1:8080 --users-file=users.yml --retention=9600h --lease-timeout=2h
 #
 # 2. Run Distributed Drill Runner (Worker Mode):
-#    lazarus --worker --control-plane="http://control-plane.internal:8080" --worker-token="secret-admin" --interval=5s
+#    LAZARUS_API_KEY="secret-admin" \
+#      lazarus --worker --control-plane="http://control-plane.internal:8080" --interval=5s
 #    The worker automatically registers its hostname/tags, sends periodic heartbeats,
-#    and claims pending manual trigger drills from the central web console.
-#    It only claims targets present in its own config; a drill whose worker
-#    dies mid-run is requeued automatically.
+#    claims pending manual trigger drills for targets present in its own config,
+#    and reports results back to the control plane automatically.
 
 targets:
   - name: production-postgres
@@ -70,9 +70,14 @@ targets:
     # Target tags for multi-environment grouping & Control Plane filtering
     tags: [prod, aws, postgres]
 
-    # Periodic verification interval when running in daemon mode (--daemon)
+    # Daemon mode (--daemon) scheduling: a 5-field cron expression in local
+    # time (or @daily/@hourly/...), or a fixed interval. schedule wins if both
+    # are set.
+    # schedule: "0 4 * * *"
     interval: 2h
 
+    # NOTE: When enabling S3 / GCS / Azure native pull below, `path` must be an
+    # exact destination file path (no glob wildcards *?[).
     # Option A: Native S3 / Cloudflare R2 / MinIO pull (No aws-cli needed!)
     # s3:
     #   bucket: my-backups
@@ -103,9 +108,9 @@ targets:
 
     # Plain path or a glob. With a glob, the most recently modified match is
     # used — that's the file you'd actually restore in an emergency. A
-    # .gpg/.pgp/.asc suffix (e.g. shop-latest.sql.gz.gpg) is decrypted
-    # automatically — see LAZARUS_GPG_PASSPHRASE and "GPG 加密備份" in the
-    # README. Nothing to set here for that; it's detected from the name.
+    # .gpg/.pgp/.asc/.age suffix (e.g. shop-latest.sql.gz.gpg or .age) is
+    # decrypted automatically — see LAZARUS_GPG_PASSPHRASE / LAZARUS_AGE_KEY_FILE
+    # in the README. Nothing to set here for that; it's detected from the name.
     path: /backups/postgres/shop-*.sql.gz
 
     # Automatically delete the downloaded backup file at path after verification
@@ -129,12 +134,6 @@ targets:
     # How long to wait for the sandbox database to accept queries (default
     # 3m). Raise it on small CI runners that start several sandboxes at once.
     # ready_timeout: 5m
-
-    # Daemon mode (--daemon) scheduling: a 5-field cron expression in local
-    # time (or @daily/@hourly/...), or a fixed interval. schedule wins if both
-    # are set.
-    # schedule: "0 4 * * *"
-    # interval: 24h
 
     # Enterprise SLA Recovery Time Objective (RTO) target. Tracked in Control Plane
     # dashboard and compliance audit certificate generation.
@@ -164,7 +163,7 @@ targets:
     # $LAZARUS_STAGE, $LAZARUS_DURATION_MS, $LAZARUS_RESTORE_DURATION_MS, etc.
     # pre_drill_command: "echo 'Drill started for $LAZARUS_TARGET'"
     # post_drill_command: "echo 'Drill finished: $LAZARUS_STATUS (took $LAZARUS_RESTORE_DURATION_MS ms)'"
-    # hooks_timeout: 30s
+    # hooks_timeout: 30s  # default: 5m
 
     # Fallback Disaster Recovery Drill & Real RPO Analysis:
     # When enabled, if the newest backup fails, Lazarus automatically attempts
@@ -191,7 +190,8 @@ targets:
     #   - /backups/postgres/diff-*.sql.gz
 
     # Modern Age Cryptographic Envelope:
-    # Set target-specific age private key or pass via LAZARUS_AGE_IDENTITY / LAZARUS_AGE_KEY_FILE env.
+    # Strongly prefer passing keys via LAZARUS_AGE_KEY_FILE or LAZARUS_AGE_IDENTITY
+    # env vars rather than committing private keys into YAML.
     # age_identity: "AGE-SECRET-KEY-1..."
 
     # Automated Incident Remediation Playbook:

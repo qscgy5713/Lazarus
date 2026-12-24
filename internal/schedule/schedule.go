@@ -79,12 +79,14 @@ func parseField(field string, lo, hi int, names map[string]int) (uint64, error) 
 	var bits uint64
 	for _, part := range strings.Split(field, ",") {
 		step := 1
+		hasStep := false
 		if i := strings.IndexByte(part, '/'); i >= 0 {
 			n, err := strconv.Atoi(part[i+1:])
 			if err != nil || n <= 0 {
 				return 0, fmt.Errorf("invalid step in %q", part)
 			}
 			step = n
+			hasStep = true
 			part = part[:i]
 		}
 
@@ -100,14 +102,18 @@ func parseField(field string, lo, hi int, names map[string]int) (uint64, error) 
 			if end, err = parseValue(b, names); err != nil {
 				return 0, err
 			}
+			// Allow Sunday at the end of a day-of-week range (e.g. mon-sun, fri-sun).
+			if hi == 7 && end == 0 && start > 0 {
+				end = 7
+			}
 		default:
 			v, err := parseValue(part, names)
 			if err != nil {
 				return 0, err
 			}
 			start, end = v, v
-			if step > 1 {
-				// "5/15" means "from 5 to the max, every 15".
+			if hasStep {
+				// "5/15" or "5/1" means "from 5 to the max, every step".
 				end = hi
 			}
 		}

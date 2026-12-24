@@ -291,3 +291,10 @@ func TestReportFallbackAndSchemaDrift(t *testing.T) {
 		t.Errorf("StepSummary missing fallback or schema warning: %s", stepOut)
 	}
 }
+
+func TestSanitizeDetailsCaseInsensitive(t *testing.T) {
+	got := sanitizeDetailsContent("a</DETAILS>b</details >c</Details>")
+	if strings.Contains(strings.ToLower(got), "</details") {
+		t.Errorf("expected all case/whitespace variants of </details> to be escaped, got %q", got)
+	}
+}

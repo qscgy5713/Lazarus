@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -39,6 +40,12 @@ type Config struct {
 	// LeaseTimeout requeues a claimed drill that hasn't reported back within
 	// this long, even if its worker still heartbeats (default 2h).
 	LeaseTimeout time.Duration
+	// ProtectMetrics requires at least RoleViewer to scrape GET /metrics
+	// when authentication is enabled.
+	ProtectMetrics bool
+	// TLSCertFile and TLSKeyFile enable native HTTPS when both are set.
+	TLSCertFile string
+	TLSKeyFile  string
 }
 
 type Server struct {
@@ -50,8 +57,10 @@ type Server struct {
 	startTime     time.Time
 	alertMu       sync.Mutex
 	lastAlerted   map[string]time.Time
+	alertClient   *http.Client
 	alertStop     chan struct{}
 	alertDone     chan struct{}
+	reaperDone    chan struct{}
 	streamClients map[chan []byte]struct{}
 	streamMu      sync.RWMutex
 	// streamStop is closed on Shutdown so long-lived SSE handlers return;
@@ -86,8 +95,10 @@ func New(cfg Config) *Server {
 		mux:           http.NewServeMux(),
 		startTime:     time.Now(),
 		lastAlerted:   make(map[string]time.Time),
+		alertClient:   &http.Client{Timeout: 10 * time.Second},
 		alertStop:     make(chan struct{}),
 		alertDone:     make(chan struct{}),
+		reaperDone:    make(chan struct{}),
 		streamClients: make(map[chan []byte]struct{}),
 		streamStop:    make(chan struct{}),
 		sessions:      newSessionStore(12 * time.Hour),
@@ -104,21 +115,29 @@ func New(cfg Config) *Server {
 }
 
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		s.mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) ListenAndServe() error {
 	s.httpSrvMu.Lock()
 	s.httpSrv = &http.Server{
 		Addr:              s.cfg.Addr,
-		Handler:           s.mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	s.httpSrvMu.Unlock()
+	if s.cfg.TLSCertFile != "" || s.cfg.TLSKeyFile != "" {
+		return s.httpSrv.ListenAndServeTLS(s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
+	}
 	return s.httpSrv.ListenAndServe()
 }
 
-// Shutdown gracefully shuts down the HTTP server and stops background alert workers.
+// Shutdown gracefully shuts down the HTTP server and stops background workers.
 func (s *Server) Shutdown(ctx context.Context) error {
 	select {
 	case <-s.alertStop:
@@ -128,6 +147,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	select {
 	case <-s.alertDone:
+	case <-ctx.Done():
+	}
+
+	select {
+	case <-s.reaperDone:
 	case <-ctx.Done():
 	}
 
@@ -161,7 +185,6 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/workers", s.handleGetWorkers)
 	s.mux.HandleFunc("POST /api/v1/workers/register", s.handleRegisterWorker)
 	s.mux.HandleFunc("POST /api/v1/workers/heartbeat", s.handleHeartbeatWorker)
-	s.mux.HandleFunc("GET /api/v1/workers/poll", s.handlePollWorker)
 	s.mux.HandleFunc("POST /api/v1/workers/poll", s.handlePollWorker)
 	s.mux.HandleFunc("GET /api/v1/reports", s.handleGetReports)
 	s.mux.HandleFunc("GET /api/v1/summary", s.handleGetSummary)
@@ -413,7 +436,7 @@ func (s *Server) handleExportPDF(w http.ResponseWriter, r *http.Request) {
 	}
 	tagFilter := r.URL.Query().Get("tag")
 	targets := s.store.GetTargetsFiltered(tagFilter)
-	summary := s.store.GetSummary()
+	summary := s.store.GetSummaryFiltered(tagFilter)
 
 	var targetAudits []certpdf.TargetAudit
 	for _, t := range targets {
@@ -554,12 +577,12 @@ func (s *Server) CheckAndSendAlerts() {
 		}
 		req.Header.Set("Content-Type", "application/json")
 
-		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Do(req)
+		resp, err := s.alertClient.Do(req)
 		if err != nil {
 			log.Printf("lazarus-server: alert delivery failed for target %q: %v", t.Name, err)
 			continue
 		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -644,7 +667,16 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if s.limiter.blocked(ip) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, `{"error":"too many failed authentication attempts"}`, http.StatusTooManyRequests)
+		return
+	}
 	res := s.authenticate(r)
+	if !res.ok && res.presented {
+		s.limiter.fail(ip)
+	}
 	role := RoleAnonymous
 	if res.ok {
 		role = res.principal.Role
@@ -823,9 +855,10 @@ func (s *Server) handlePollWorker(w http.ResponseWriter, r *http.Request) {
 	var tags, targetNames []string
 	workerID := r.URL.Query().Get("worker_id")
 	tagsParam := r.URL.Query().Get("tags")
-	if tagsParam != "" {
+	targetsParam := r.URL.Query().Get("targets")
+	if tagsParam != "" || targetsParam != "" {
 		tags = splitCSVParam(tagsParam)
-		targetNames = splitCSVParam(r.URL.Query().Get("targets"))
+		targetNames = splitCSVParam(targetsParam)
 	} else if r.Body != nil {
 		r.Body = http.MaxBytesReader(w, r.Body, maxSmallBodyBytes)
 		var req struct {
@@ -836,7 +869,9 @@ func (s *Server) handlePollWorker(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
 			tags = req.Tags
 			targetNames = req.Targets
-			workerID = req.WorkerID
+			if req.WorkerID != "" {
+				workerID = req.WorkerID
+			}
 		}
 	}
 
@@ -879,6 +914,7 @@ func splitCSVParam(v string) []string {
 
 // leaseReaper periodically requeues drills whose worker vanished mid-run.
 func (s *Server) leaseReaper() {
+	defer close(s.reaperDone)
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {

@@ -3,7 +3,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -334,6 +336,8 @@ const defaultParallelism = 4
 
 const defaultFetchTimeout = 5 * time.Minute
 
+var validNetworkName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -341,7 +345,9 @@ func Load(path string) (*Config, error) {
 	}
 
 	var cfg Config
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
@@ -371,9 +377,23 @@ func (c *Config) applyDefaultsAndValidate() error {
 	c.GPGPassphrase = os.Getenv(gpgPassphraseEnvVar)
 	c.AgeIdentity = os.Getenv("LAZARUS_AGE_IDENTITY")
 	if c.AgeIdentity == "" && os.Getenv("LAZARUS_AGE_KEY_FILE") != "" {
-		if data, err := os.ReadFile(os.Getenv("LAZARUS_AGE_KEY_FILE")); err == nil {
-			c.AgeIdentity = strings.TrimSpace(string(data))
+		keyPath := os.Getenv("LAZARUS_AGE_KEY_FILE")
+		data, err := os.ReadFile(keyPath)
+		if err != nil {
+			return fmt.Errorf("read LAZARUS_AGE_KEY_FILE %q: %w", keyPath, err)
 		}
+		var keyLines []string
+		for _, line := range strings.Split(string(data), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			keyLines = append(keyLines, trimmed)
+		}
+		if len(keyLines) == 0 {
+			return fmt.Errorf("LAZARUS_AGE_KEY_FILE %q contains no valid age identity lines", keyPath)
+		}
+		c.AgeIdentity = strings.Join(keyLines, "\n")
 	}
 
 	seen := make(map[string]bool, len(c.Targets))
@@ -392,8 +412,23 @@ func (c *Config) applyDefaultsAndValidate() error {
 			return fmt.Errorf("target %q: path is required", t.Name)
 		}
 
-		if t.FetchCommand != "" && t.FetchTimeout <= 0 {
+		if (t.FetchCommand != "" || t.S3 != nil || t.GCS != nil || t.Azure != nil) && t.FetchTimeout <= 0 {
 			t.FetchTimeout = defaultFetchTimeout
+		}
+		if t.MaxAge < 0 {
+			return fmt.Errorf("target %q: max_age must not be negative", t.Name)
+		}
+		if t.MaxRestoreDuration < 0 {
+			return fmt.Errorf("target %q: max_restore_duration must not be negative", t.Name)
+		}
+		if t.ReadyTimeout < 0 {
+			return fmt.Errorf("target %q: ready_timeout must not be negative", t.Name)
+		}
+		if t.Interval < 0 {
+			return fmt.Errorf("target %q: interval must not be negative", t.Name)
+		}
+		if t.SLARTO < 0 {
+			return fmt.Errorf("target %q: sla_rto must not be negative", t.Name)
 		}
 
 		remoteSources := 0
@@ -533,9 +568,24 @@ func (c *Config) applyDefaultsAndValidate() error {
 
 		if t.CPUs != "" {
 			t.CPUs = strings.TrimSpace(t.CPUs)
-			if _, err := strconv.ParseFloat(t.CPUs, 64); err != nil {
-				return fmt.Errorf("target %q: cpus must be a valid number (e.g. \"1.5\"), got %q", t.Name, t.CPUs)
+			v, err := strconv.ParseFloat(t.CPUs, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+				return fmt.Errorf("target %q: cpus must be a valid number (> 0, e.g. \"1.5\"), got %q", t.Name, t.CPUs)
 			}
+		}
+		if t.Image != "" && (strings.HasPrefix(t.Image, "-") || strings.ContainsAny(t.Image, " \t\r\n")) {
+			return fmt.Errorf("target %q: invalid image %q", t.Name, t.Image)
+		}
+		if t.Network != "" {
+			t.Network = strings.TrimSpace(t.Network)
+			if t.Network != "" {
+				if strings.EqualFold(t.Network, "host") || !validNetworkName.MatchString(t.Network) {
+					return fmt.Errorf("target %q: disallowed network %q", t.Name, t.Network)
+				}
+			}
+		}
+		if t.MemoryLimit != "" && strings.HasPrefix(strings.TrimSpace(t.MemoryLimit), "-") {
+			return fmt.Errorf("target %q: invalid memory_limit %q", t.Name, t.MemoryLimit)
 		}
 
 		if t.SizeDrift != nil {
@@ -588,6 +638,23 @@ func (c *Config) applyNotifyDefaults() error {
 		return fmt.Errorf("notify.when %q is not on_failure, always or never", c.Notify.When)
 	}
 
+	if c.Notify.Format == "email" && c.Notify.When != "never" {
+		if c.Notify.SMTP == nil {
+			return fmt.Errorf("notify.smtp configuration is required when notify.format is email")
+		}
+		if c.Notify.SMTP.Password == "" {
+			if envPw := os.Getenv("LAZARUS_SMTP_PASSWORD"); envPw != "" {
+				c.Notify.SMTP.Password = envPw
+			}
+		}
+		if c.Notify.SMTP.Host == "" {
+			return fmt.Errorf("notify.smtp.host is required when notify.format is email")
+		}
+		if len(c.Notify.SMTP.To) == 0 {
+			return fmt.Errorf("notify.smtp.to is required when notify.format is email")
+		}
+	}
+
 	return nil
 }
 
@@ -601,9 +668,14 @@ func validateCheck(targetName string, index int, c *Check) error {
 	if c.Name == "" {
 		c.Name = c.SQL
 	}
-
+	if c.MaxRPO < 0 || c.MaxLag < 0 {
+		return fmt.Errorf("target %q check %q: max_rpo/max_lag must not be negative", targetName, c.Name)
+	}
 	if c.MaxRPO == 0 && c.MaxLag > 0 {
 		c.MaxRPO = c.MaxLag
+	}
+	if c.Min != nil && c.Max != nil && *c.Min > *c.Max {
+		return fmt.Errorf("target %q check %q: expect_min (%d) cannot be greater than expect_max (%d)", targetName, c.Name, *c.Min, *c.Max)
 	}
 
 	expectations := 0

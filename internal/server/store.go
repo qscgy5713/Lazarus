@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -108,42 +109,7 @@ func (s *Store) RecordReportBy(report InboundReport, reporter string) {
 		}
 
 		if len(res.Tags) > 0 {
-			rec.Tags = res.Tags
-		}
-
-		// The report closes any lease a worker held on this target.
-		rec.ClaimedBy = ""
-		rec.ClaimedAt = time.Time{}
-
-		rec.LastPassed = res.Passed
-		rec.LastDrilledAt = now
-		rec.LastHostname = report.Hostname
-		rec.LastStage = res.Stage
-		rec.LastError = res.Error
-		rec.LastBackupPath = res.BackupPath
-		rec.LastBackupSize = res.BackupSizeHuman
-		rec.LastBackupAge = res.BackupAge
-		rec.LastDurationMs = res.DurationMs
-		rec.LastRestoreMs = res.RestoreDurationMs
-		rec.LastChecks = res.Checks
-		rec.LastLogsTail = res.LogsTail
-		rec.PeakMemoryBytes = res.PeakMemoryBytes
-		rec.DiskFootprintBytes = res.DiskFootprintBytes
-		rec.IncrementalPatchesApplied = res.IncrementalPatchesApplied
-		rec.Remediation = res.Remediation
-		rec.HasRPOCheck = res.HasRPOCheck
-		rec.MaxRPOLagSec = res.MaxRPOLagSec
-		rec.RPOViolated = res.RPOViolated
-		rec.SLARTOMs = res.SLARTOMs
-		rec.SLARTO = ""
-		if res.SLARTOMs > 0 {
-			rec.SLARTO = (time.Duration(res.SLARTOMs) * time.Millisecond).String()
-		}
-
-		if res.Passed {
-			rec.Status = StatusHealthy
-		} else {
-			rec.Status = StatusFailed
+			rec.Tags = append([]string(nil), res.Tags...)
 		}
 
 		checksTotal := len(res.Checks)
@@ -157,10 +123,47 @@ func (s *Store) RecordReportBy(report InboundReport, reporter string) {
 			}
 		}
 
-		// Append to history, keeping last 20
-		rec.RecentHistory = append(rec.RecentHistory, HistoryRecord{
+		// Only overwrite latest target status (and release an active worker
+		// lease) when this report is not older than the most recent drill
+		// already recorded.
+		if rec.LastDrilledAt.IsZero() || !now.Before(rec.LastDrilledAt) {
+			rec.ClaimedBy = ""
+			rec.ClaimedAt = time.Time{}
+			rec.LastPassed = res.Passed
+			rec.LastDrilledAt = now
+			rec.LastHostname = report.Hostname
+			rec.LastStage = res.Stage
+			rec.LastError = res.Error
+			rec.LastBackupPath = res.BackupPath
+			rec.LastBackupSize = res.BackupSizeHuman
+			rec.LastBackupAge = res.BackupAge
+			rec.LastDurationMs = res.DurationMs
+			rec.LastRestoreMs = res.RestoreDurationMs
+			rec.LastChecks = append([]InboundCheck(nil), res.Checks...)
+			rec.LastLogsTail = res.LogsTail
+			rec.PeakMemoryBytes = res.PeakMemoryBytes
+			rec.DiskFootprintBytes = res.DiskFootprintBytes
+			rec.IncrementalPatchesApplied = append([]string(nil), res.IncrementalPatchesApplied...)
+			rec.Remediation = cloneRemediation(res.Remediation)
+			rec.HasRPOCheck = res.HasRPOCheck
+			rec.MaxRPOLagSec = res.MaxRPOLagSec
+			rec.RPOViolated = res.RPOViolated
+			rec.SLARTOMs = res.SLARTOMs
+			rec.SLARTO = ""
+			if res.SLARTOMs > 0 {
+				rec.SLARTO = (time.Duration(res.SLARTOMs) * time.Millisecond).String()
+			}
+
+			if res.Passed {
+				rec.Status = StatusHealthy
+			} else {
+				rec.Status = StatusFailed
+			}
+		}
+
+		histRec := HistoryRecord{
 			Target:                    res.Target,
-			Tags:                      res.Tags,
+			Tags:                      append([]string(nil), res.Tags...),
 			DrilledAt:                 now,
 			Passed:                    res.Passed,
 			Stage:                     res.Stage,
@@ -175,13 +178,19 @@ func (s *Store) RecordReportBy(report InboundReport, reporter string) {
 			LogsTail:                  res.LogsTail,
 			PeakMemoryBytes:           res.PeakMemoryBytes,
 			DiskFootprintBytes:        res.DiskFootprintBytes,
-			IncrementalPatchesApplied: res.IncrementalPatchesApplied,
-			Remediation:               res.Remediation,
+			IncrementalPatchesApplied: append([]string(nil), res.IncrementalPatchesApplied...),
+			Remediation:               cloneRemediation(res.Remediation),
 			HasRPOCheck:               res.HasRPOCheck,
 			MaxRPOLagSec:              res.MaxRPOLagSec,
 			RPOViolated:               res.RPOViolated,
 			ReportedBy:                reporter,
-		})
+		}
+		rec.RecentHistory = append(rec.RecentHistory, histRec)
+		if n := len(rec.RecentHistory); n >= 2 && rec.RecentHistory[n-1].DrilledAt.Before(rec.RecentHistory[n-2].DrilledAt) {
+			sort.SliceStable(rec.RecentHistory, func(i, j int) bool {
+				return rec.RecentHistory[i].DrilledAt.Before(rec.RecentHistory[j].DrilledAt)
+			})
+		}
 		s.pruneHistory(rec)
 	}
 
@@ -190,6 +199,8 @@ func (s *Store) RecordReportBy(report InboundReport, reporter string) {
 
 // pruneHistory applies the count and age limits, and drops log tails from
 // all but the newest uiHistoryLen records so a year of history stays small.
+// Allocates a fresh backing slice so any previously cloned snapshot is never
+// mutated in place.
 func (s *Store) pruneHistory(rec *TargetRecord) {
 	cutoff := time.Now().Add(-s.retention)
 	h := rec.RecentHistory
@@ -200,11 +211,56 @@ func (s *Store) pruneHistory(rec *TargetRecord) {
 	if len(h)-start > s.historyLimit {
 		start = len(h) - s.historyLimit
 	}
-	h = h[start:]
-	for i := 0; i < len(h)-uiHistoryLen; i++ {
-		h[i].LogsTail = ""
+	trimmed := make([]HistoryRecord, len(h)-start)
+	copy(trimmed, h[start:])
+	for i := 0; i < len(trimmed)-uiHistoryLen; i++ {
+		trimmed[i].LogsTail = ""
 	}
-	rec.RecentHistory = h
+	rec.RecentHistory = trimmed
+}
+
+func cloneRemediation(r *RemediationRecord) *RemediationRecord {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	return &cp
+}
+
+func cloneTargetRecord(rec *TargetRecord, maxHistory int) *TargetRecord {
+	cloned := *rec
+	if len(rec.Tags) > 0 {
+		cloned.Tags = append([]string(nil), rec.Tags...)
+	}
+	if len(rec.LastChecks) > 0 {
+		cloned.LastChecks = append([]InboundCheck(nil), rec.LastChecks...)
+	}
+	if len(rec.IncrementalPatchesApplied) > 0 {
+		cloned.IncrementalPatchesApplied = append([]string(nil), rec.IncrementalPatchesApplied...)
+	}
+	cloned.Remediation = cloneRemediation(rec.Remediation)
+
+	hist := rec.RecentHistory
+	if maxHistory > 0 && len(hist) > maxHistory {
+		hist = hist[len(hist)-maxHistory:]
+	}
+	if len(hist) > 0 {
+		histCopy := make([]HistoryRecord, len(hist))
+		for i, h := range hist {
+			if len(h.Tags) > 0 {
+				h.Tags = append([]string(nil), h.Tags...)
+			}
+			if len(h.IncrementalPatchesApplied) > 0 {
+				h.IncrementalPatchesApplied = append([]string(nil), h.IncrementalPatchesApplied...)
+			}
+			h.Remediation = cloneRemediation(h.Remediation)
+			histCopy[i] = h
+		}
+		cloned.RecentHistory = histCopy
+	} else if rec.RecentHistory != nil {
+		cloned.RecentHistory = []HistoryRecord{}
+	}
+	return &cloned
 }
 
 // RecordAudit appends an operator action to the persisted audit log.
@@ -380,8 +436,7 @@ func (s *Store) ClaimPendingTarget(workerID string, workerTags, targetNames []st
 		rec.ClaimedBy = workerID
 		rec.ClaimedAt = time.Now().UTC()
 		s.save()
-		cloned := *rec
-		return &cloned, true
+		return cloneTargetRecord(rec, uiHistoryLen), true
 	}
 
 	return nil, false
@@ -463,11 +518,9 @@ func (s *Store) targetsFilteredLocked(tagFilter string) []*TargetRecord {
 		if tagFilter != "" && !hasTag(rec.Tags, tagFilter) {
 			continue
 		}
-		// Clone record to prevent mutating internal pointer
-		cloned := *rec
-		if n := len(cloned.RecentHistory); n > uiHistoryLen {
-			cloned.RecentHistory = cloned.RecentHistory[n-uiHistoryLen:]
-		}
+		// Deep-clone record so callers encoding outside the lock never race
+		// with concurrent RecordReportBy / pruneHistory writes.
+		cloned := cloneTargetRecord(rec, uiHistoryLen)
 		if rec.Muted {
 			cloned.Status = StatusMuted
 		} else if s.overdueThreshold > 0 && now.Sub(rec.LastDrilledAt) > s.overdueThreshold {
@@ -479,7 +532,7 @@ func (s *Store) targetsFilteredLocked(tagFilter string) []*TargetRecord {
 		// it also holds for records persisted before sla_rto existed.
 		cloned.SLAPassed = cloned.Status == StatusHealthy &&
 			(cloned.SLARTOMs <= 0 || cloned.LastRestoreMs <= cloned.SLARTOMs)
-		out = append(out, &cloned)
+		out = append(out, cloned)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -494,12 +547,18 @@ func (s *Store) GetTargets() []*TargetRecord {
 }
 
 func (s *Store) GetSummary() Summary {
+	return s.GetSummaryFiltered("")
+}
+
+// GetSummaryFiltered returns summary statistics scoped to targets matching
+// tagFilter (or all targets when tagFilter is empty).
+func (s *Store) GetSummaryFiltered(tagFilter string) Summary {
 	// Hold the lock for the whole computation: the MTTR loop below walks
 	// s.targets directly, which races with RecordReport otherwise.
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	targets := s.targetsFilteredLocked("")
+	targets := s.targetsFilteredLocked(tagFilter)
 	var sum Summary
 	sum.TotalTargets = len(targets)
 	slaPassed := 0
@@ -530,6 +589,9 @@ func (s *Store) GetSummary() Summary {
 	cutoff30d := time.Now().Add(-30 * 24 * time.Hour)
 
 	for _, rec := range s.targets {
+		if tagFilter != "" && !hasTag(rec.Tags, tagFilter) {
+			continue
+		}
 		for _, h := range rec.RecentHistory {
 			if h.DrilledAt.After(cutoff30d) {
 				sum.TotalDrills30d++
@@ -682,10 +744,19 @@ func (s *Store) load() {
 	}
 	data, err := os.ReadFile(s.filePath)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("lazarus-server: warning: could not read state file %q: %v", s.filePath, err)
+		}
 		return
 	}
 	var state persistedState
 	if err := json.Unmarshal(data, &state); err != nil {
+		backupPath := fmt.Sprintf("%s.corrupt.%d", s.filePath, time.Now().Unix())
+		if bErr := os.WriteFile(backupPath, data, 0600); bErr == nil {
+			log.Printf("lazarus-server: ERROR: corrupt state file %q (%v); preserved copy at %q", s.filePath, err, backupPath)
+		} else {
+			log.Printf("lazarus-server: ERROR: corrupt state file %q: %v", s.filePath, err)
+		}
 		return
 	}
 	for _, t := range state.Targets {
@@ -712,11 +783,13 @@ func (s *Store) save() {
 	state := persistedState{Targets: targetsList, Reports: s.reports, Audit: s.audit}
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
+		log.Printf("lazarus-server: ERROR: marshal state failed: %v", err)
 		return
 	}
 	dir := filepath.Dir(s.filePath)
 	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := os.MkdirAll(dir, 0750); err != nil {
+			log.Printf("lazarus-server: ERROR: create state dir %q failed: %v", dir, err)
 			return
 		}
 	} else {
@@ -725,6 +798,7 @@ func (s *Store) save() {
 
 	tmp, err := os.CreateTemp(dir, ".lazarus-server-*.tmp")
 	if err != nil {
+		log.Printf("lazarus-server: ERROR: create temp state file failed: %v", err)
 		return
 	}
 	tmpPath := tmp.Name()
@@ -732,13 +806,25 @@ func (s *Store) save() {
 
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
+		log.Printf("lazarus-server: ERROR: write temp state file failed: %v", err)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		log.Printf("lazarus-server: ERROR: sync temp state file failed: %v", err)
 		return
 	}
 	if err := tmp.Close(); err != nil {
+		log.Printf("lazarus-server: ERROR: close temp state file failed: %v", err)
 		return
 	}
-	_ = os.Chmod(tmpPath, 0644)
-	_ = os.Rename(tmpPath, s.filePath)
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		log.Printf("lazarus-server: ERROR: chmod temp state file failed: %v", err)
+		return
+	}
+	if err := os.Rename(tmpPath, s.filePath); err != nil {
+		log.Printf("lazarus-server: ERROR: rename state file %q failed: %v", s.filePath, err)
+	}
 }
 
 // SeedDemoData populates representative drill records (healthy, failed, and overdue) for demonstration.

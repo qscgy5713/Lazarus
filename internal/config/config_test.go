@@ -840,3 +840,48 @@ func TestScheduleAndRemediationValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkWhitelistAndEmailSMTPRequired(t *testing.T) {
+	for _, badNet := range []string{"host", "HOST", "name=host", "host,alias=foo", "ns:/proc/1/ns/net", "container:abc", "-evil"} {
+		path := writeConfig(t, `
+targets:
+  - name: net-test
+    engine: postgres
+    path: /backups/db.sql
+    network: "`+badNet+`"
+    checks:
+      - {sql: "SELECT 1", expect_equal: 1}
+`)
+		if _, err := Load(path); err == nil {
+			t.Errorf("network %q should be rejected", badNet)
+		}
+	}
+
+	goodPath := writeConfig(t, `
+targets:
+  - name: net-ok
+    engine: postgres
+    path: /backups/db.sql
+    network: "my_isolated-net.1"
+    checks:
+      - {sql: "SELECT 1", expect_equal: 1}
+`)
+	if _, err := Load(goodPath); err != nil {
+		t.Fatalf("valid network rejected: %v", err)
+	}
+
+	missingSMTP := writeConfig(t, `
+notify:
+  format: email
+  when: on_failure
+targets:
+  - name: email-test
+    engine: sqlite
+    path: /backups/app.db
+    checks:
+      - {sql: "SELECT 1", expect_equal: 1}
+`)
+	if _, err := Load(missingSMTP); err == nil {
+		t.Errorf("format: email without smtp should fail validation when when != never")
+	}
+}

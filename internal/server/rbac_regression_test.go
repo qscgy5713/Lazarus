@@ -179,3 +179,76 @@ func TestShutdownEndsSSEStreams(t *testing.T) {
 		t.Fatal("SSE stream still open after Shutdown")
 	}
 }
+
+func TestAuthMeIsRateLimited(t *testing.T) {
+	s := New(Config{AdminKey: "secret-admin"})
+	for i := 0; i < 10; i++ {
+		rec := doReq(t, s, "GET", "/api/v1/auth/me", fmt.Sprintf("guess-%d", i), nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("attempt %d: status = %d, want 200", i, rec.Code)
+		}
+	}
+	// 11th request from same IP must be blocked even with the right token.
+	rec := doReq(t, s, "GET", "/api/v1/auth/me", "secret-admin", nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after brute-force attempts on /api/v1/auth/me, got %d", rec.Code)
+	}
+}
+
+// Run with -race: GetTargets encodes RecentHistory outside the store lock
+// while concurrent RecordReportBy calls pruneHistory.
+func TestGetTargetsConcurrentWithPruneHistory(t *testing.T) {
+	s := New(Config{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			s.store.RecordReport(InboundReport{
+				Results: []InboundResult{{Target: "db", Passed: true, LogsTail: "tail", RestoreDurationMs: 10}},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			rec := doReq(t, s, "GET", "/api/v1/targets", "", nil)
+			if rec.Code != http.StatusOK {
+				t.Errorf("status = %d", rec.Code)
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func TestMetricsPromQuoteAndProtectMetrics(t *testing.T) {
+	s := New(Config{AdminKey: "adm", ViewerKey: "view", ProtectMetrics: true})
+	s.store.RecordReport(InboundReport{Results: []InboundResult{{Target: "db\t\"prod\"\nline", Passed: true}}})
+
+	if rec := doReq(t, s, "GET", "/metrics", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("protected /metrics without auth = %d, want 401", rec.Code)
+	}
+	rec := doReq(t, s, "GET", "/metrics", "view", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("protected /metrics with viewer = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, `\t`) {
+		t.Fatalf("metrics output contains invalid Prometheus escape \\t:\n%s", body)
+	}
+	if !strings.Contains(body, `target="db \"prod\"\nline"`) {
+		t.Fatalf("metrics output missing properly escaped label:\n%s", body)
+	}
+}
+
+func TestExportPDFScopedByTagSummary(t *testing.T) {
+	s := New(Config{})
+	s.store.RecordReport(InboundReport{Results: []InboundResult{
+		{Target: "prod-db", Tags: []string{"prod"}, Passed: true},
+		{Target: "staging-db", Tags: []string{"staging"}, Passed: false},
+	}})
+	sum := s.store.GetSummaryFiltered("prod")
+	if sum.TotalTargets != 1 || sum.Healthy != 1 || sum.Failed != 0 || sum.SLAPercentage != 100.0 {
+		t.Fatalf("prod scoped summary = %+v, want 1/1 healthy 100%%", sum)
+	}
+}

@@ -19,11 +19,15 @@ func TestCreateCorruptedBackupCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	corruptPath, err := createCorruptedBackupCopy(origPath, 16)
+	corruptPath, cleanup, err := createCorruptedBackupCopy(origPath, 16)
 	if err != nil {
 		t.Fatalf("createCorruptedBackupCopy failed: %v", err)
 	}
-	defer os.Remove(corruptPath)
+	defer cleanup()
+
+	if filepath.Dir(corruptPath) == dir {
+		t.Fatalf("corrupted copy %q must not be created inside production backup dir %q", corruptPath, dir)
+	}
 
 	// Ensure original file is untouched
 	readOrig, err := os.ReadFile(origPath)

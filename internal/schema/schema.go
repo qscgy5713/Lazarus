@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"lazarus/internal/config"
-	"lazarus/internal/sandbox"
 )
 
 // TableInfo represents a table or collection with its estimated/exact row count.
@@ -41,17 +40,40 @@ func Inspect(ctx context.Context, engine config.Engine, queryFn func(ctx context
 		return nil, fmt.Errorf("schema introspection query failed: %w", err)
 	}
 
-	return parseTableList(raw), nil
+	tables := parseTableList(raw)
+
+	// SQLite doesn't have a catalog row-count column, so count each table
+	// explicitly so EmptyTables detection actually works for SQLite backups.
+	if engine == config.EngineSQLite {
+		for i := range tables {
+			quoted := `"` + strings.ReplaceAll(tables[i].Name, `"`, `""`) + `"`
+			cntRaw, cntErr := queryFn(ctx, fmt.Sprintf("SELECT count(*) FROM (SELECT 1 FROM %s LIMIT 1);", quoted))
+			if cntErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			if c, parseErr := strconv.ParseInt(strings.TrimSpace(cntRaw), 10, 64); parseErr == nil {
+				tables[i].RowCount = c
+			}
+		}
+	}
+
+	return tables, nil
 }
 
 func introspectionQuery(engine config.Engine) string {
 	switch engine {
 	case config.EnginePostgres:
-		return "SELECT tablename, 1 FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename;"
+		// Check table non-emptiness across all user schemas using LIMIT 1
+		// (avoiding full-table scans on multi-GB dumps while keeping public
+		// table names unqualified for compatibility with schema_baseline).
+		return `SELECT CASE WHEN schemaname = 'public' THEN tablename ELSE schemaname || '.' || tablename END, (xpath('/row/cnt/text()', query_to_xml(format('SELECT count(*) AS cnt FROM (SELECT 1 FROM %I.%I LIMIT 1) _t', schemaname, tablename), false, true, '')))[1]::text::bigint FROM pg_catalog.pg_tables WHERE schemaname NOT LIKE 'pg_%' AND schemaname <> 'information_schema' ORDER BY schemaname, tablename;`
 	case config.EngineMySQL:
-		return "SELECT table_name, table_rows FROM information_schema.tables WHERE table_schema = '" + sandbox.DBName() + "' ORDER BY table_name;"
+		return "SELECT table_name, COALESCE(table_rows, -1) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name;"
 	case config.EngineSQLite:
-		return "SELECT name, 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
+		return "SELECT name, -1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
 	case config.EngineMongoDB:
 		return "db.getCollectionNames().sort().map(c => c + '|' + db.getCollection(c).countDocuments()).join('\\n')"
 	default:
@@ -68,21 +90,26 @@ func parseTableList(raw string) []TableInfo {
 		if l == "" {
 			continue
 		}
-		// Split by tab, pipe, or space
 		var name string
 		var count int64 = -1
 
-		if strings.Contains(l, "|") {
-			parts := strings.Split(l, "|")
-			name = strings.TrimSpace(parts[0])
-			if len(parts) > 1 {
-				count, _ = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+		if idx := strings.LastIndex(l, "|"); idx >= 0 {
+			name = strings.TrimSpace(l[:idx])
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(l[idx+1:]), 10, 64); err == nil {
+				count = parsed
+			}
+		} else if idx := strings.LastIndex(l, "\t"); idx >= 0 {
+			name = strings.TrimSpace(l[:idx])
+			if parsed, err := strconv.ParseInt(strings.TrimSpace(l[idx+1:]), 10, 64); err == nil {
+				count = parsed
 			}
 		} else {
 			fields := strings.Fields(l)
 			name = fields[0]
 			if len(fields) > 1 {
-				count, _ = strconv.ParseInt(fields[1], 10, 64)
+				if parsed, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
+					count = parsed
+				}
 			}
 		}
 

@@ -13,12 +13,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lazarus/internal/azurefetch"
 	"lazarus/internal/backup"
 	"lazarus/internal/check"
 	"lazarus/internal/config"
+	"lazarus/internal/decrypt"
 	"lazarus/internal/fetch"
 	"lazarus/internal/gcsfetch"
 	"lazarus/internal/redischeck"
@@ -123,9 +125,14 @@ func Run(ctx context.Context, target config.Target, baseline int64, hasBaseline 
 }
 
 // RunWithProgress verifies a single target with live stage progress reporting.
-func RunWithProgress(ctx context.Context, target config.Target, baseline int64, hasBaseline bool, keepOnFailure bool, gpgPassphrase string, onProgress ProgressCallback) (result Result) {
+func RunWithProgress(ctx context.Context, target config.Target, baseline int64, hasBaseline bool, keepOnFailure bool, gpgPassphrase string, onProgress ProgressCallback) Result {
+	return runWithSchemaBaseline(ctx, target, baseline, hasBaseline, nil, keepOnFailure, gpgPassphrase, onProgress)
+}
+
+func runWithSchemaBaseline(ctx context.Context, target config.Target, baseline int64, hasBaseline bool, schemaBaseline map[string]int64, keepOnFailure bool, gpgPassphrase string, onProgress ProgressCallback) (result Result) {
 	started := time.Now()
 	result = Result{Target: target.Name, Tags: target.Tags, Stage: StagePreHook, SLARTO: target.SLARTO}
+	var primaryBackupPath string
 
 	reportStage := func(s Stage) {
 		result.Stage = s
@@ -135,20 +142,34 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 	}
 	reportStage(StagePreHook)
 
+	// CleanupBackup is registered BEFORE the post-hook/remediation defer so
+	// Go's LIFO defer order runs it LAST: post_drill_command still sees the
+	// backup file, and a fallback recovery never deletes the only good older backup.
+	if target.CleanupBackup {
+		defer func() {
+			if !result.Passed || result.Err != nil || result.FallbackUsed {
+				return
+			}
+			if primaryBackupPath != "" {
+				_ = os.Remove(primaryBackupPath)
+			} else if result.Backup != nil && result.Backup.Path != "" {
+				_ = os.Remove(result.Backup.Path)
+			} else if target.Path != "" {
+				_ = os.Remove(target.Path)
+			}
+		}()
+	}
+
 	defer func() {
-		result.Duration = time.Since(started)
-		if onProgress != nil {
-			onProgress(target.Name, result.Stage, "", true, result.Passed)
-		}
-		// Run post_drill_command if configured
-		if target.PostDrillCommand != "" {
+		// Run post_drill_command if configured (skip if caller cancelled ctx).
+		if target.PostDrillCommand != "" && ctx.Err() == nil {
 			hookErr := runHook(ctx, target.PostDrillCommand, target.HooksTimeout, map[string]string{
 				"LAZARUS_TARGET":               target.Name,
 				"LAZARUS_ENGINE":               string(target.Engine),
 				"LAZARUS_STATUS":               hookStatus(result.Passed),
 				"LAZARUS_STAGE":                string(result.Stage),
 				"LAZARUS_ERROR":                errString(result.Err),
-				"LAZARUS_DURATION_MS":          fmt.Sprintf("%d", result.Duration.Milliseconds()),
+				"LAZARUS_DURATION_MS":          fmt.Sprintf("%d", time.Since(started).Milliseconds()),
 				"LAZARUS_RESTORE_DURATION_MS":  fmt.Sprintf("%d", result.RestoreDuration.Milliseconds()),
 				"LAZARUS_BACKUP_PATH":          backupPath(result.Backup),
 				"LAZARUS_FALLBACK_USED":        fmt.Sprintf("%t", result.FallbackUsed),
@@ -163,14 +184,15 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 			}
 		}
 
-		// Trigger automated incident remediation playbook if configured and criteria met
-		if target.Remediation != nil && target.Remediation.Command != "" {
+		// Trigger automated incident remediation playbook if configured and criteria met.
+		// Never trigger incident remediation just because the operator sent SIGINT/SIGTERM.
+		if target.Remediation != nil && target.Remediation.Command != "" && ctx.Err() == nil {
 			shouldTrigger := false
 			triggerOn := target.Remediation.TriggerOn
 			if triggerOn == "" || triggerOn == "failure" {
 				shouldTrigger = !result.Passed || result.Err != nil
 			} else if triggerOn == "critical_drift" {
-				shouldTrigger = result.Stage == StageSizeDrift || (result.SchemaDrift != nil && len(result.SchemaDrift.MissingTables) > 0)
+				shouldTrigger = result.Stage == StageSizeDrift || (result.SchemaDrift != nil && result.SchemaDrift.HasCriticalDrift)
 			}
 			if shouldTrigger {
 				remRes := runRemediation(ctx, target.Remediation.Command, target.Remediation.Timeout, map[string]string{
@@ -185,20 +207,12 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 				result.Remediation = &remRes
 			}
 		}
-	}()
 
-	if target.CleanupBackup {
-		defer func() {
-			if !result.Passed || result.Err != nil {
-				return
-			}
-			if result.Backup != nil && result.Backup.Path != "" {
-				_ = os.Remove(result.Backup.Path)
-			} else if target.Path != "" {
-				_ = os.Remove(target.Path)
-			}
-		}()
-	}
+		result.Duration = time.Since(started)
+		if onProgress != nil {
+			onProgress(target.Name, result.Stage, "", true, result.Passed)
+		}
+	}()
 
 	// 1. Pre-drill hook
 	if target.PreDrillCommand != "" {
@@ -214,7 +228,7 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 	}
 
 	// 2. Fetch
-	result.Stage = StageFetch
+	reportStage(StageFetch)
 	if target.FetchCommand != "" {
 		if err := fetch.Run(ctx, target.FetchCommand, target.FetchTimeout); err != nil {
 			result.Err = err
@@ -223,17 +237,21 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 	}
 
 	if target.S3 != nil {
+		fetchCtx, cancel := withOptionalTimeout(ctx, target.FetchTimeout)
+		defer cancel()
 		downloader := s3fetch.New()
 		if isTerminal(os.Stderr) {
 			downloader.ProgressWriter = os.Stderr
 		}
-		if err := downloader.Download(ctx, target.S3, target.Path); err != nil {
+		if err := downloader.Download(fetchCtx, target.S3, target.Path); err != nil {
 			result.Err = fmt.Errorf("s3 download: %w", err)
 			return
 		}
 	}
 
 	if target.GCS != nil {
+		fetchCtx, cancel := withOptionalTimeout(ctx, target.FetchTimeout)
+		defer cancel()
 		downloader := gcsfetch.New()
 		if target.GCS.Endpoint != "" {
 			downloader.WithBaseURL(target.GCS.Endpoint)
@@ -241,13 +259,15 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 		if isTerminal(os.Stderr) {
 			downloader.ProgressWriter = os.Stderr
 		}
-		if err := downloader.Download(ctx, target.GCS, target.Path); err != nil {
+		if err := downloader.Download(fetchCtx, target.GCS, target.Path); err != nil {
 			result.Err = fmt.Errorf("gcs download: %w", err)
 			return
 		}
 	}
 
 	if target.Azure != nil {
+		fetchCtx, cancel := withOptionalTimeout(ctx, target.FetchTimeout)
+		defer cancel()
 		downloader := azurefetch.New()
 		if target.Azure.Endpoint != "" {
 			downloader.WithBaseURL(target.Azure.Endpoint)
@@ -255,48 +275,56 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 		if isTerminal(os.Stderr) {
 			downloader.ProgressWriter = os.Stderr
 		}
-		if err := downloader.Download(ctx, target.Azure, target.Path); err != nil {
+		if err := downloader.Download(fetchCtx, target.Azure, target.Path); err != nil {
 			result.Err = fmt.Errorf("azure download: %w", err)
 			return
 		}
 	}
 
 	// 3. Locate
-	result.Stage = StageLocate
+	reportStage(StageLocate)
 	allFiles, err := backup.LocateAll(target.Path)
 	if err != nil {
 		result.Err = err
 		return
 	}
 	file := allFiles[0]
+	primaryBackupPath = file.Path
 	result.Backup = file
 
 	var primaryErr error
 	var primaryStage Stage
 
+	// Only retain the failed primary container when fallback won't immediately
+	// run and supersede it (avoiding orphaned containers when fallback succeeds).
+	primaryKeep := keepOnFailure && (!target.FallbackOnFailure || len(allFiles) <= 1)
+
 	// Check if chaos testing is enabled for primary backup
 	if target.Chaos.Enabled {
-		corruptPath, cErr := createCorruptedBackupCopy(file.Path, target.Chaos.CorruptBytes)
-		if cErr == nil {
-			defer os.Remove(corruptPath)
-			result.ChaosInjected = true
-			chaosFile := &backup.File{Path: corruptPath, Size: file.Size, ModTime: file.ModTime}
-			primaryErr, primaryStage = executeSingleDrill(ctx, target, chaosFile, baseline, hasBaseline, keepOnFailure, gpgPassphrase, &result, onProgress)
-			if primaryErr == nil {
-				// Corrupted backup unexpectedly passed
-				result.ChaosPassed = false
-				result.ChaosMessage = fmt.Sprintf("Chaos drill warning: corrupted primary backup %s unexpectedly passed restore", filepath.Base(file.Path))
-				result.Stage = StageDone
-				result.Passed = true
-				return
-			}
-		} else {
-			// Fallback to normal execution if corruption copy failed
-			primaryErr, primaryStage = executeSingleDrill(ctx, target, file, baseline, hasBaseline, keepOnFailure, gpgPassphrase, &result, onProgress)
+		corruptPath, cleanupChaos, cErr := createCorruptedBackupCopy(file.Path, target.Chaos.CorruptBytes)
+		if cErr != nil {
+			result.Stage = StageLocate
+			result.Err = fmt.Errorf("chaos drill setup failed: could not create corrupted copy: %w", cErr)
+			result.ChaosPassed = false
+			result.ChaosMessage = result.Err.Error()
+			return
+		}
+		defer cleanupChaos()
+		result.ChaosInjected = true
+		chaosCopy := *file
+		chaosCopy.Path = corruptPath
+		primaryErr, primaryStage = executeSingleDrill(ctx, target, &chaosCopy, baseline, hasBaseline, schemaBaseline, primaryKeep, gpgPassphrase, &result, onProgress)
+		if primaryErr == nil {
+			// Corrupted backup unexpectedly passed
+			result.ChaosPassed = false
+			result.ChaosMessage = fmt.Sprintf("Chaos drill warning: corrupted primary backup %s unexpectedly passed restore", filepath.Base(file.Path))
+			result.Stage = StageDone
+			result.Passed = true
+			return
 		}
 	} else {
 		// Run drill against primary (newest) backup normally
-		primaryErr, primaryStage = executeSingleDrill(ctx, target, file, baseline, hasBaseline, keepOnFailure, gpgPassphrase, &result, onProgress)
+		primaryErr, primaryStage = executeSingleDrill(ctx, target, file, baseline, hasBaseline, schemaBaseline, primaryKeep, gpgPassphrase, &result, onProgress)
 	}
 
 	if primaryErr == nil {
@@ -305,13 +333,13 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 		return
 	}
 
-	// Primary drill failed. Check if fallback recovery drill is enabled.
-	if !target.FallbackOnFailure || len(allFiles) <= 1 {
+	// Primary drill failed. Do not enter fallback loop on cancellation.
+	if ctx.Err() != nil || !target.FallbackOnFailure || len(allFiles) <= 1 {
 		result.Stage = primaryStage
 		result.Err = primaryErr
 		if target.Chaos.Enabled && result.ChaosInjected {
 			result.ChaosPassed = false
-			result.ChaosMessage = fmt.Sprintf("Chaos drill failed: primary corrupted backup failed, but fallback is disabled or no older backups exist")
+			result.ChaosMessage = "Chaos drill failed: primary corrupted backup failed, but fallback is disabled or no older backups exist"
 		}
 		return
 	}
@@ -323,16 +351,23 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 	}
 
 	var fallbackFound bool
-	for i := 1; i < len(allFiles) && i <= maxDepth; i++ {
+	lastIdx := min(len(allFiles)-1, maxDepth)
+	for i := 1; i <= lastIdx; i++ {
+		if ctx.Err() != nil {
+			break
+		}
 		fallbackFile := allFiles[i]
 		fbResult := Result{Target: target.Name, Tags: target.Tags, SLARTO: target.SLARTO, Backup: fallbackFile}
-		fbErr, _ := executeSingleDrill(ctx, target, fallbackFile, baseline, hasBaseline, keepOnFailure, gpgPassphrase, &fbResult, onProgress)
+		fbKeep := keepOnFailure && i == lastIdx
+		fbErr, _ := executeSingleDrill(ctx, target, fallbackFile, baseline, hasBaseline, schemaBaseline, fbKeep, gpgPassphrase, &fbResult, onProgress)
 		if fbErr == nil {
 			// Fallback succeeded!
 			fallbackFound = true
 			result.Passed = true
 			result.Stage = StageDone
 			result.Err = nil
+			result.LogsTail = ""
+			result.DebugHint = ""
 			result.Backup = fallbackFile
 			result.RestoreDuration = fbResult.RestoreDuration
 			result.Checks = fbResult.Checks
@@ -357,18 +392,29 @@ func RunWithProgress(ctx context.Context, target config.Target, baseline int64, 
 			}
 			break
 		}
+		if fbKeep && fbResult.DebugHint != "" {
+			result.DebugHint = fbResult.DebugHint
+			result.LogsTail = fbResult.LogsTail
+		}
 	}
 
 	if !fallbackFound {
 		result.Stage = primaryStage
-		result.Err = fmt.Errorf("%w (fallback drill tried %d older backup(s), all failed)", primaryErr, min(len(allFiles)-1, maxDepth))
+		result.Err = fmt.Errorf("%w (fallback drill tried %d older backup(s), all failed)", primaryErr, lastIdx)
 		if target.Chaos.Enabled && result.ChaosInjected {
 			result.ChaosPassed = false
 			result.ChaosMessage = fmt.Sprintf("Chaos drill failed: simulated corruption on %s caused failure, and fallback drills on %d older backup(s) all failed",
-				filepath.Base(file.Path), min(len(allFiles)-1, maxDepth))
+				filepath.Base(file.Path), lastIdx)
 		}
 	}
 	return
+}
+
+func withOptionalTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d > 0 {
+		return context.WithTimeout(ctx, d)
+	}
+	return ctx, func() {}
 }
 
 func executeSingleDrill(
@@ -377,6 +423,7 @@ func executeSingleDrill(
 	file *backup.File,
 	baseline int64,
 	hasBaseline bool,
+	schemaBaseline map[string]int64,
 	keepOnFailure bool,
 	gpgPassphrase string,
 	result *Result,
@@ -442,9 +489,7 @@ func executeSingleDrill(
 		}
 		inspectSchema = func(ctx context.Context) ([]schema.TableInfo, error) {
 			return schema.Inspect(ctx, target.Engine, func(ctx context.Context, query string) (string, error) {
-				cmd := exec.CommandContext(ctx, "sqlite3", path, query)
-				out, err := cmd.CombinedOutput()
-				return string(out), err
+				return sqlitecheck.QueryReadOnly(ctx, path, query)
 			})
 		}
 	} else if target.Engine == config.EngineRedis && file.Format == backup.FormatRedisRDB {
@@ -456,7 +501,12 @@ func executeSingleDrill(
 		if err != nil {
 			return err, StageRestore
 		}
-		defer cleanupRDB()
+		keepRDB := false
+		defer func() {
+			if !keepRDB {
+				cleanupRDB()
+			}
+		}()
 
 		sbOpts.DataDir = rdbDir
 		sb, err := sandbox.StartWithOptions(ctx, target.Engine, target.Image, sbOpts)
@@ -465,14 +515,21 @@ func executeSingleDrill(
 		}
 		defer func() {
 			if (drillErr != nil || result.Err != nil) && sb != nil {
-				result.LogsTail = sb.LogsTail(ctx, 50)
+				logsCtx, logsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				result.LogsTail = sb.LogsTail(logsCtx, 50)
+				logsCancel()
 			}
 			if keepOnFailure && (drillErr != nil || result.Err != nil) {
+				keepRDB = true
 				result.DebugHint = debugHint(sb)
 				return
 			}
 			sb.Stop()
 		}()
+
+		if err := applyIncrementalPatches(ctx, target, sb, "", gpgPassphrase, result); err != nil {
+			return err, StageRestore
+		}
 
 		result.RestoreDuration = time.Since(restoreStarted)
 		if fp, err := sb.Footprint(ctx); err == nil {
@@ -496,7 +553,9 @@ func executeSingleDrill(
 		}
 		defer func() {
 			if (drillErr != nil || result.Err != nil) && sb != nil {
-				result.LogsTail = sb.LogsTail(ctx, 50)
+				logsCtx, logsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				result.LogsTail = sb.LogsTail(logsCtx, 50)
+				logsCancel()
 			}
 			if keepOnFailure && (drillErr != nil || result.Err != nil) {
 				result.DebugHint = debugHint(sb)
@@ -549,18 +608,38 @@ func executeSingleDrill(
 		if err != nil {
 			return fmt.Errorf("schema inspection failed: %w", err), StageSchema
 		}
-		drift := schema.CompareWithNames(tables, target.SchemaBaseline)
+		var drift schema.DriftReport
+		if len(target.SchemaBaseline) > 0 {
+			drift = schema.CompareWithNames(tables, target.SchemaBaseline)
+		} else if len(schemaBaseline) > 0 {
+			prev := make([]schema.TableInfo, 0, len(schemaBaseline))
+			for name, count := range schemaBaseline {
+				prev = append(prev, schema.TableInfo{Name: name, RowCount: count})
+			}
+			drift = schema.Compare(tables, prev)
+		} else {
+			drift = schema.Compare(tables, nil)
+		}
 		result.SchemaDrift = &drift
-		if len(drift.MissingTables) > 0 {
-			return fmt.Errorf("schema validation failed: missing expected tables %v", drift.MissingTables), StageSchema
+		if drift.HasCriticalDrift {
+			var parts []string
+			if len(drift.MissingTables) > 0 {
+				parts = append(parts, fmt.Sprintf("missing tables %v", drift.MissingTables))
+			}
+			if len(drift.EmptyTables) > 0 {
+				parts = append(parts, fmt.Sprintf("empty tables %v", drift.EmptyTables))
+			}
+			return fmt.Errorf("schema validation failed: %s", strings.Join(parts, "; ")), StageSchema
 		}
 	}
 
-	// Checks
+	// Checks: evaluate all checks first so RPO metrics are always aggregated
+	// even if an earlier non-RPO check fails.
 	if onProgress != nil {
 		onProgress(target.Name, StageChecks, "", false, false)
 	}
 	result.Checks = runChecks(ctx)
+	var firstFail error
 	for _, c := range result.Checks {
 		if c.IsRPOCheck {
 			result.HasRPOCheck = true
@@ -571,15 +650,19 @@ func executeSingleDrill(
 				result.RPOViolated = true
 			}
 		}
-		if !c.Passed {
-			return fmt.Errorf("check %q failed: %s", c.Name, c.Reason), StageChecks
+		if !c.Passed && firstFail == nil {
+			firstFail = fmt.Errorf("check %q failed: %s", c.Name, c.Reason)
 		}
+	}
+	if firstFail != nil {
+		return firstFail, StageChecks
 	}
 
 	return nil, StageDone
 }
 
 func querySandbox(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, q string) (string, error) {
+	var env []string
 	var args []string
 	switch engine {
 	case config.EnginePostgres:
@@ -592,16 +675,16 @@ func querySandbox(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine
 			"--command", q,
 		}
 	case config.EngineMySQL:
+		env = []string{"MYSQL_PWD=" + sandbox.Password()}
 		args = []string{
 			"mysql",
 			"--user=root",
-			"--password=" + sandbox.Password(),
 			"--skip-column-names", "--batch",
 			"--execute=" + q,
 			sandbox.DBName(),
 		}
 	case config.EngineMongoDB:
-		evalCode := fmt.Sprintf("const db = db.getSiblingDB('%s'); print(%s)", sandbox.DBName(), q)
+		evalCode := fmt.Sprintf("db = db.getSiblingDB('%s'); print(%s)", sandbox.DBName(), q)
 		args = []string{
 			"mongosh",
 			"--username", sandbox.User(),
@@ -613,11 +696,38 @@ func querySandbox(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine
 	default:
 		return "", fmt.Errorf("unsupported engine for schema inspection: %s", engine)
 	}
-	out, err := sb.Exec(ctx, "", args...)
+	out, _, err := sb.ExecOutput(ctx, "", env, args...)
 	if engine == config.EngineMySQL {
 		out = check.StripMySQLPasswordWarning(out)
 	}
 	return out, err
+}
+
+var sensitiveEnvVars = map[string]bool{
+	"LAZARUS_GPG_PASSPHRASE": true,
+	"LAZARUS_AGE_IDENTITY":   true,
+	"LAZARUS_AGE_KEY_FILE":   true,
+	"LAZARUS_API_KEY":        true,
+	"LAZARUS_SMTP_PASSWORD":  true,
+	"AWS_SECRET_ACCESS_KEY":  true,
+	"AWS_SESSION_TOKEN":      true,
+	"AZURE_STORAGE_KEY":      true,
+}
+
+func sanitizedHookEnv(extra map[string]string) []string {
+	var out []string
+	for _, kv := range os.Environ() {
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			if sensitiveEnvVars[kv[:idx]] {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for k, v := range extra {
+		out = append(out, fmt.Sprintf("%s=%s", k, v))
+	}
+	return out
 }
 
 func runHook(ctx context.Context, cmdStr string, timeout time.Duration, env map[string]string) error {
@@ -628,10 +738,8 @@ func runHook(ctx context.Context, cmdStr string, timeout time.Duration, env map[
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
-	cmd.Env = os.Environ()
-	for k, v := range env {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-	}
+	prepareSubprocess(cmd)
+	cmd.Env = sanitizedHookEnv(env)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -710,12 +818,20 @@ func RunAll(ctx context.Context, targets []config.Target, st *state.State, paral
 	return RunAllWithProgress(ctx, targets, st, parallelism, keepOnFailure, gpgPassphrase, nil)
 }
 
+var orphanReapRunning atomic.Bool
+
 // RunAllWithProgress verifies every target while reporting stage transitions to onProgress.
 func RunAllWithProgress(ctx context.Context, targets []config.Target, st *state.State, parallelism int, keepOnFailure bool, gpgPassphrase string, onProgress ProgressCallback) []Result {
-	// Proactively sweep any leftover orphan sandboxes in the background
-	go func() {
-		_, _ = sandbox.ReapOrphans(context.Background(), 2*time.Hour)
-	}()
+	// Proactively sweep leftover orphan sandboxes in the background, guarded so
+	// daemon/worker loops never pile up concurrent docker ps calls.
+	if orphanReapRunning.CompareAndSwap(false, true) {
+		go func() {
+			defer orphanReapRunning.Store(false)
+			reapCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, _ = sandbox.ReapOrphans(reapCtx, 2*time.Hour)
+		}()
+	}
 
 	if parallelism <= 0 {
 		parallelism = 1
@@ -726,28 +842,48 @@ func RunAllWithProgress(ctx context.Context, targets []config.Target, st *state.
 	var wg sync.WaitGroup
 
 	for i, target := range targets {
+		select {
+		case <-ctx.Done():
+			results[i] = Result{Target: target.Name, Tags: target.Tags, Stage: StagePreHook, Err: ctx.Err(), SLARTO: target.SLARTO}
+			continue
+		case sem <- struct{}{}:
+		}
+
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(i int, target config.Target) {
 			defer wg.Done()
 			defer func() { <-sem }()
 
 			var baseline int64
 			var hasBaseline bool
-			if ts, ok := st.Get(target.Name); ok {
-				baseline, hasBaseline = ts.LastSizeBytes, true
+			var schemaBaseline map[string]int64
+			if st != nil {
+				if ts, ok := st.Get(target.Name); ok {
+					baseline, hasBaseline = ts.LastSizeBytes, true
+					schemaBaseline = ts.SchemaRowCounts
+				}
 			}
 
-			result := RunWithProgress(ctx, target, baseline, hasBaseline, keepOnFailure, gpgPassphrase, onProgress)
+			result := runWithSchemaBaseline(ctx, target, baseline, hasBaseline, schemaBaseline, keepOnFailure, gpgPassphrase, onProgress)
 			results[i] = result
 
 			// A fallback pass verified an older backup; recording its size
 			// would lower the drift baseline below the real newest backup.
-			if result.Passed && result.Backup != nil && !result.FallbackUsed {
-				st.Set(target.Name, state.TargetState{
+			if st != nil && result.Passed && result.Backup != nil && !result.FallbackUsed {
+				nextState := state.TargetState{
 					LastSizeBytes: result.Backup.Size,
 					UpdatedAt:     time.Now(),
-				})
+				}
+				if result.SchemaDrift != nil && len(result.SchemaDrift.Tables) > 0 {
+					counts := make(map[string]int64, len(result.SchemaDrift.Tables))
+					for _, tbl := range result.SchemaDrift.Tables {
+						counts[tbl.Name] = tbl.RowCount
+					}
+					nextState.SchemaRowCounts = counts
+				} else if len(schemaBaseline) > 0 {
+					nextState.SchemaRowCounts = schemaBaseline
+				}
+				st.Set(target.Name, nextState)
 			}
 		}(i, target)
 	}
@@ -756,38 +892,47 @@ func RunAllWithProgress(ctx context.Context, targets []config.Target, st *state.
 	return results
 }
 
-// createCorruptedBackupCopy creates a disposable temporary copy of srcPath with
-// deliberate byte flips to simulate backup corruption for chaos drill testing.
-// The copy is streamed and only the corrupted window is touched in memory, so
-// multi-GB backups don't have to fit in RAM.
-func createCorruptedBackupCopy(srcPath string, corruptBytes int) (path string, err error) {
+// createCorruptedBackupCopy creates a disposable temporary copy of srcPath in
+// its own temp directory (never inside the production backup directory where a
+// glob/rsync could pick it up) with deliberate byte flips for chaos testing.
+func createCorruptedBackupCopy(srcPath string, corruptBytes int) (path string, cleanup func(), err error) {
 	src, err := os.Open(srcPath)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer src.Close()
 
-	tmpFile, err := os.CreateTemp("", "lazarus-chaos-*"+filepath.Ext(srcPath))
+	tmpDir, err := os.MkdirTemp("", "lazarus-chaos-*")
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	tmpPath := tmpFile.Name()
+	cleanupDir := func() { _ = os.RemoveAll(tmpDir) }
+
+	// Preserve base filename inside the private temp dir so .age/.gz extension
+	// detection still matches the original backup without polluting srcPath's dir.
+	tmpPath := filepath.Join(tmpDir, filepath.Base(srcPath))
+	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		cleanupDir()
+		return "", nil, err
+	}
 	defer func() {
 		if cerr := tmpFile.Close(); err == nil && cerr != nil {
 			err = cerr
 		}
 		if err != nil {
-			_ = os.Remove(tmpPath)
+			cleanupDir()
 			path = ""
+			cleanup = nil
 		}
 	}()
 
 	size, err := io.Copy(tmpFile, src)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if size == 0 {
-		return "", fmt.Errorf("backup file is empty")
+		return "", nil, fmt.Errorf("backup file is empty")
 	}
 
 	if corruptBytes <= 0 {
@@ -800,15 +945,15 @@ func createCorruptedBackupCopy(srcPath string, corruptBytes int) (path string, e
 	n := min(int64(corruptBytes), size-offset)
 	window := make([]byte, n)
 	if _, err := tmpFile.ReadAt(window, offset); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	for i := range window {
 		window[i] ^= 0xFF
 	}
 	if _, err := tmpFile.WriteAt(window, offset); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return tmpPath, nil
+	return tmpPath, cleanupDir, nil
 }
 
 func isTerminal(f *os.File) bool {
@@ -865,9 +1010,8 @@ func applyIncrementalPatches(
 	for _, patch := range patchFiles {
 		patchBase := filepath.Base(patch.Path)
 		if target.Engine == config.EngineSQLite {
-			cmd := exec.CommandContext(ctx, "sqlite3", sqlitePath, fmt.Sprintf(".read %s", patch.Path))
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("incremental patch %s failed: %w: %s", patchBase, err, strings.TrimSpace(string(out)))
+			if err := applySQLitePatch(ctx, sqlitePath, patch, restoreOpts); err != nil {
+				return fmt.Errorf("incremental patch %s failed: %w", patchBase, err)
 			}
 		} else {
 			if _, err := restore.ApplyPatch(ctx, sb, target.Engine, patch, restoreOpts); err != nil {
@@ -877,6 +1021,45 @@ func applyIncrementalPatches(
 		result.IncrementalPatchesApplied = append(result.IncrementalPatchesApplied, patchBase)
 	}
 
+	return nil
+}
+
+// applySQLitePatch decrypts and decompresses patch (if needed) and streams its
+// SQL into sqlite3 via stdin, avoiding sqlite3's `.read` command which executes
+// shell pipelines on paths starting with `|`.
+func applySQLitePatch(ctx context.Context, sqlitePath string, patch *backup.File, opts restore.Options) error {
+	srcPath := patch.Path
+	if patch.Encrypted {
+		decryptedPath, cleanup, err := decrypt.DecryptWithOptions(ctx, srcPath, opts.GPGPassphrase, opts.AgeIdentity)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		srcPath = decryptedPath
+	}
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return fmt.Errorf("open patch %q: %w", srcPath, err)
+	}
+	defer f.Close()
+
+	decomp, err := patch.OpenDecompressor(f)
+	if err != nil {
+		return err
+	}
+	defer decomp.Close()
+
+	args := []string{"-bail", "-batch", "-init", os.DevNull}
+	if sqlitecheck.SupportsSafeFlag() {
+		args = append(args, "-safe")
+	}
+	args = append(args, "--", sqlitePath)
+	cmd := exec.CommandContext(ctx, "sqlite3", args...)
+	cmd.Stdin = decomp
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
 	return nil
 }
 
@@ -894,10 +1077,8 @@ func runRemediation(ctx context.Context, cmdStr string, timeout time.Duration, e
 	}
 
 	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
-	cmd.Env = os.Environ()
-	for k, v := range env {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-	}
+	prepareSubprocess(cmd)
+	cmd.Env = sanitizedHookEnv(env)
 
 	out, err := cmd.CombinedOutput()
 	res.Duration = time.Since(started)

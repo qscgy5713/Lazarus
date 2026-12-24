@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"lazarus/internal/config"
 	"lazarus/internal/verify"
@@ -26,15 +27,18 @@ type TargetProgress struct {
 
 // Tracker coordinates live multi-line terminal progress for parallel drills.
 type Tracker struct {
-	w       io.Writer
-	mu      sync.Mutex
-	targets []*TargetProgress
-	indices map[string]int
-	started time.Time
-	ticker  *time.Ticker
-	done    chan struct{}
-	enabled bool
-	lines   int
+	w        io.Writer
+	mu       sync.Mutex
+	targets  []*TargetProgress
+	indices  map[string]int
+	started  time.Time
+	ticker   *time.Ticker
+	done     chan struct{}
+	stopped  bool
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+	enabled  bool
+	lines    int
 }
 
 // NewTracker creates a live multi-target progress bar tracker.
@@ -70,15 +74,24 @@ func (t *Tracker) Start() {
 		return
 	}
 
+	t.mu.Lock()
+	if t.ticker != nil || t.stopped {
+		t.mu.Unlock()
+		return
+	}
 	t.render(true)
 	t.ticker = time.NewTicker(100 * time.Millisecond)
+	tickerC := t.ticker.C
+	t.wg.Add(1)
+	t.mu.Unlock()
 
 	go func() {
+		defer t.wg.Done()
 		for {
 			select {
 			case <-t.done:
 				return
-			case <-t.ticker.C:
+			case <-tickerC:
 				t.mu.Lock()
 				t.render(false)
 				t.mu.Unlock()
@@ -113,20 +126,27 @@ func (t *Tracker) Update(target string, stage verify.Stage, detail string, done 
 
 // Stop terminates the ticker and redraws the final completed progress status.
 func (t *Tracker) Stop() {
-	if !t.enabled {
+	if !t.enabled || len(t.targets) == 0 {
 		return
 	}
 
-	if t.ticker != nil {
-		t.ticker.Stop()
+	t.stopOnce.Do(func() {
+		t.mu.Lock()
+		t.stopped = true
+		tk := t.ticker
+		t.ticker = nil
+		t.mu.Unlock()
+		if tk != nil {
+			tk.Stop()
+		}
 		close(t.done)
-	}
+		t.wg.Wait()
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	t.render(false)
-	fmt.Fprintln(t.w)
+		t.mu.Lock()
+		t.render(false)
+		fmt.Fprintln(t.w)
+		t.mu.Unlock()
+	})
 }
 
 func stagePercentage(s verify.Stage) int {
@@ -178,7 +198,7 @@ func progressBar(pct int, width int) string {
 }
 
 func (t *Tracker) render(first bool) {
-	totalLines := len(t.targets) + 2
+	totalLines := len(t.targets) + 1
 
 	if !first && t.lines > 0 {
 		// Move cursor up to overwrite previous render
@@ -236,10 +256,18 @@ func (t *Tracker) render(first bool) {
 }
 
 func truncateOrPad(s string, width int) string {
-	if len(s) > width {
-		return s[:width]
+	var clean []rune
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			clean = append(clean, ' ')
+		} else {
+			clean = append(clean, r)
+		}
 	}
-	return s
+	if len(clean) > width {
+		return string(clean[:width])
+	}
+	return string(clean)
 }
 
 // IsTerminal returns true if f is an interactive TTY terminal.

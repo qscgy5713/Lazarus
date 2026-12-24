@@ -4,10 +4,43 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"strings"
 )
+
+// promQuote formats a Prometheus label value per the text exposition format,
+// escaping only \, ", and \n (unlike Go %q which emits \t or \uXXXX escapes
+// that Prometheus parsers reject).
+func promQuote(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteByte(' ')
+		default:
+			if r < 0x20 || r == 0x7f {
+				b.WriteByte(' ')
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
 
 // handleMetrics exposes Prometheus format metrics for targets and verification drills.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.ProtectMetrics && !s.requireRole(w, r, RoleViewer) {
+		return
+	}
 	summary := s.store.GetSummary()
 	targets := s.store.GetTargets()
 
@@ -36,7 +69,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		case StatusMuted:
 			statusVal = 3
 		}
-		fmt.Fprintf(&buf, "lazarus_target_status{target=%q} %d\n", t.Name, statusVal)
+		fmt.Fprintf(&buf, "lazarus_target_status{target=%s} %d\n", promQuote(t.Name), statusVal)
 	}
 
 	// 3. Last drill timestamp
@@ -44,7 +77,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	buf.WriteString("# TYPE lazarus_target_last_drill_timestamp_seconds gauge\n")
 	for _, t := range targets {
 		if !t.LastDrilledAt.IsZero() {
-			fmt.Fprintf(&buf, "lazarus_target_last_drill_timestamp_seconds{target=%q} %d\n", t.Name, t.LastDrilledAt.Unix())
+			fmt.Fprintf(&buf, "lazarus_target_last_drill_timestamp_seconds{target=%s} %d\n", promQuote(t.Name), t.LastDrilledAt.Unix())
 		}
 	}
 
@@ -53,7 +86,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	buf.WriteString("# TYPE lazarus_target_restore_duration_seconds gauge\n")
 	for _, t := range targets {
 		restoreSec := float64(t.LastRestoreMs) / 1000.0
-		fmt.Fprintf(&buf, "lazarus_target_restore_duration_seconds{target=%q} %.3f\n", t.Name, restoreSec)
+		fmt.Fprintf(&buf, "lazarus_target_restore_duration_seconds{target=%s} %.3f\n", promQuote(t.Name), restoreSec)
 	}
 
 	// 5. Total duration seconds
@@ -61,7 +94,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	buf.WriteString("# TYPE lazarus_target_duration_seconds gauge\n")
 	for _, t := range targets {
 		totalSec := float64(t.LastDurationMs) / 1000.0
-		fmt.Fprintf(&buf, "lazarus_target_duration_seconds{target=%q} %.3f\n", t.Name, totalSec)
+		fmt.Fprintf(&buf, "lazarus_target_duration_seconds{target=%s} %.3f\n", promQuote(t.Name), totalSec)
 	}
 
 	// 6. Sandbox Peak RAM Bytes
@@ -69,7 +102,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	buf.WriteString("# TYPE lazarus_sandbox_peak_memory_bytes gauge\n")
 	for _, t := range targets {
 		if t.PeakMemoryBytes > 0 {
-			fmt.Fprintf(&buf, "lazarus_sandbox_peak_memory_bytes{target=%q} %d\n", t.Name, t.PeakMemoryBytes)
+			fmt.Fprintf(&buf, "lazarus_sandbox_peak_memory_bytes{target=%s} %d\n", promQuote(t.Name), t.PeakMemoryBytes)
 		}
 	}
 
@@ -78,7 +111,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	buf.WriteString("# TYPE lazarus_sandbox_disk_footprint_bytes gauge\n")
 	for _, t := range targets {
 		if t.DiskFootprintBytes > 0 {
-			fmt.Fprintf(&buf, "lazarus_sandbox_disk_footprint_bytes{target=%q} %d\n", t.Name, t.DiskFootprintBytes)
+			fmt.Fprintf(&buf, "lazarus_sandbox_disk_footprint_bytes{target=%s} %d\n", promQuote(t.Name), t.DiskFootprintBytes)
 		}
 	}
 
@@ -86,7 +119,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	buf.WriteString("\n# HELP lazarus_incremental_patches_count Total number of incremental patches applied in the last drill.\n")
 	buf.WriteString("# TYPE lazarus_incremental_patches_count gauge\n")
 	for _, t := range targets {
-		fmt.Fprintf(&buf, "lazarus_incremental_patches_count{target=%q} %d\n", t.Name, len(t.IncrementalPatchesApplied))
+		fmt.Fprintf(&buf, "lazarus_incremental_patches_count{target=%s} %d\n", promQuote(t.Name), len(t.IncrementalPatchesApplied))
 	}
 
 	// 9. Remediation Playbook Status (1=success, 0=failed, -1=not triggered)
@@ -101,7 +134,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 				remVal = 0
 			}
 		}
-		fmt.Fprintf(&buf, "lazarus_remediation_status{target=%q} %d\n", t.Name, remVal)
+		fmt.Fprintf(&buf, "lazarus_remediation_status{target=%s} %d\n", promQuote(t.Name), remVal)
 	}
 
 	// 10. SLA Compliance Rate & MTTR
@@ -118,7 +151,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	buf.WriteString("# TYPE lazarus_target_rpo_lag_seconds gauge\n")
 	for _, t := range targets {
 		if t.HasRPOCheck {
-			fmt.Fprintf(&buf, "lazarus_target_rpo_lag_seconds{target=%q} %.3f\n", t.Name, t.MaxRPOLagSec)
+			fmt.Fprintf(&buf, "lazarus_target_rpo_lag_seconds{target=%s} %.3f\n", promQuote(t.Name), t.MaxRPOLagSec)
 		}
 	}
 
@@ -130,7 +163,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			if t.RPOViolated {
 				compVal = 0
 			}
-			fmt.Fprintf(&buf, "lazarus_target_rpo_compliant{target=%q} %d\n", t.Name, compVal)
+			fmt.Fprintf(&buf, "lazarus_target_rpo_compliant{target=%s} %d\n", promQuote(t.Name), compVal)
 		}
 	}
 

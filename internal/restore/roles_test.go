@@ -135,3 +135,25 @@ func TestScanRolesHandlesFileEndingWithoutTrailingNewline(t *testing.T) {
 		t.Errorf("scanRoles() = %v, want [app_user] even without a trailing newline", got)
 	}
 }
+
+func TestScanRolesSkipsCopyDataAndFoldsCase(t *testing.T) {
+	dump := `
+-- ALTER TABLE ignored OWNER TO comment_role;
+alter table public.items owner to MixedCaseRole;
+grant select on public.items to alice, bob;
+COPY public.messages (body) FROM stdin;
+Please GRANT access TO fake$lazarus$role;
+ALTER TABLE x OWNER TO copy_data_role;
+\.
+`
+	got := scanRoles(strings.NewReader(dump))
+	want := []string{"alice", "bob", "mixedcaserole"}
+	if len(got) != len(want) {
+		t.Fatalf("scanRoles() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

@@ -7,6 +7,7 @@ package state
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -15,8 +16,9 @@ import (
 
 // TargetState is what's remembered about one target's last known-good run.
 type TargetState struct {
-	LastSizeBytes int64     `json:"last_size_bytes"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	LastSizeBytes   int64            `json:"last_size_bytes"`
+	UpdatedAt       time.Time        `json:"updated_at"`
+	SchemaRowCounts map[string]int64 `json:"schema_row_counts,omitempty"`
 }
 
 // State is the full on-disk record, keyed by target name. Verifying targets
@@ -73,6 +75,11 @@ func (s *State) Save(path string) error {
 	// only atomic within a single filesystem, and a directory elsewhere
 	// (e.g. the default /tmp) could easily be a different one.
 	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return fmt.Errorf("create state directory %q: %w", dir, err)
+		}
+	}
 	tmp, err := os.CreateTemp(dir, ".lazarus-state-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp state file: %w", err)
@@ -83,6 +90,10 @@ func (s *State) Save(path string) error {
 	if _, err := tmp.Write(raw); err != nil {
 		tmp.Close()
 		return fmt.Errorf("write state file %q: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("sync temp state file %q: %w", tmpPath, err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temp state file %q: %w", tmpPath, err)
@@ -103,6 +114,9 @@ func (s *State) Get(target string) (TargetState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ts, ok := s.Targets[target]
+	if ok && ts.SchemaRowCounts != nil {
+		ts.SchemaRowCounts = maps.Clone(ts.SchemaRowCounts)
+	}
 	return ts, ok
 }
 
@@ -112,6 +126,9 @@ func (s *State) Set(target string, ts TargetState) {
 	defer s.mu.Unlock()
 	if s.Targets == nil {
 		s.Targets = map[string]TargetState{}
+	}
+	if ts.SchemaRowCounts != nil {
+		ts.SchemaRowCounts = maps.Clone(ts.SchemaRowCounts)
 	}
 	s.Targets[target] = ts
 }

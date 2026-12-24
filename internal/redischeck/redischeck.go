@@ -2,6 +2,7 @@
 package redischeck
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"lazarus/internal/backup"
 	"lazarus/internal/decrypt"
 )
+
+var redisRDBHeader = []byte("REDIS")
 
 // Prepare extracts and decrypts an RDB backup into a temporary directory containing dump.rdb,
 // suitable for mounting into a Redis sandbox container at /data.
@@ -24,53 +27,80 @@ func PrepareWithOptions(ctx context.Context, file *backup.File, gpgPassphrase, a
 	if err != nil {
 		return "", nil, fmt.Errorf("create redis temp dir: %w", err)
 	}
-
-	var cleanups []func()
-	cleanupAll := func() {
-		for i := len(cleanups) - 1; i >= 0; i-- {
-			cleanups[i]()
-		}
-		_ = os.RemoveAll(tmpDir)
-	}
+	cleanupDir := func() { _ = os.RemoveAll(tmpDir) }
 
 	srcPath := file.Path
 	if file.Encrypted {
-		decryptedPath, cleanup, err := decrypt.DecryptWithOptions(ctx, srcPath, gpgPassphrase, ageIdentity)
+		decryptedPath, cleanupDecrypt, err := decrypt.DecryptWithOptions(ctx, srcPath, gpgPassphrase, ageIdentity)
 		if err != nil {
-			cleanupAll()
+			cleanupDir()
 			return "", nil, err
 		}
+		// Remove intermediate decrypted plaintext immediately after copying.
+		defer cleanupDecrypt()
 		srcPath = decryptedPath
-		cleanups = append(cleanups, cleanup)
 	}
 
 	src, err := os.Open(srcPath)
 	if err != nil {
-		cleanupAll()
+		cleanupDir()
 		return "", nil, fmt.Errorf("open redis backup %q: %w", srcPath, err)
 	}
 	defer src.Close()
 
 	decomp, err := file.OpenDecompressor(src)
 	if err != nil {
-		cleanupAll()
+		cleanupDir()
 		return "", nil, err
 	}
-	defer decomp.Close()
-	reader := decomp
+
+	// Validate the RDB magic header BEFORE streaming the rest of the payload to
+	// disk so corrupt or non-RDB multi-GB inputs fail fast without wasting I/O.
+	hdr := make([]byte, len(redisRDBHeader))
+	nHdr, hdrErr := io.ReadFull(decomp, hdr)
+	if hdrErr != nil {
+		_ = decomp.Close()
+		cleanupDir()
+		if hdrErr == io.EOF || hdrErr == io.ErrUnexpectedEOF {
+			return "", nil, fmt.Errorf("invalid redis RDB backup: file is empty or truncated (%d bytes)", nHdr)
+		}
+		return "", nil, fmt.Errorf("read redis RDB header: %w", hdrErr)
+	}
+	if !bytes.Equal(hdr, redisRDBHeader) {
+		_ = decomp.Close()
+		cleanupDir()
+		return "", nil, fmt.Errorf("invalid redis RDB backup: missing REDIS magic header")
+	}
 
 	dstPath := filepath.Join(tmpDir, "dump.rdb")
 	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		cleanupAll()
+		_ = decomp.Close()
+		cleanupDir()
 		return "", nil, fmt.Errorf("create temp dump.rdb: %w", err)
 	}
-	defer dst.Close()
 
-	if _, err := io.Copy(dst, reader); err != nil {
-		cleanupAll()
+	if _, err := dst.Write(hdr); err != nil {
+		_ = dst.Close()
+		_ = decomp.Close()
+		cleanupDir()
+		return "", nil, fmt.Errorf("write dump.rdb header: %w", err)
+	}
+	if _, err := io.Copy(dst, decomp); err != nil {
+		_ = dst.Close()
+		_ = decomp.Close()
+		cleanupDir()
 		return "", nil, fmt.Errorf("copy dump.rdb content: %w", err)
 	}
+	if err := decomp.Close(); err != nil {
+		_ = dst.Close()
+		cleanupDir()
+		return "", nil, fmt.Errorf("finish decompressing dump.rdb: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		cleanupDir()
+		return "", nil, fmt.Errorf("close temp dump.rdb: %w", err)
+	}
 
-	return tmpDir, cleanupAll, nil
+	return tmpDir, cleanupDir, nil
 }

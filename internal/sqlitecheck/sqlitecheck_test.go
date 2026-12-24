@@ -239,3 +239,28 @@ func TestPrepareEncryptedOutputFileIsNotWorldOrGroupReadable(t *testing.T) {
 		t.Errorf("prepared temp file mode = %v, want no group/other permission bits", info.Mode().Perm())
 	}
 }
+
+func TestIntegrityCheckFailsOnEmptyFile(t *testing.T) {
+	requireSQLite(t)
+	empty := filepath.Join(t.TempDir(), "empty.db")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := IntegrityCheck(context.Background(), empty); err == nil {
+		t.Fatal("IntegrityCheck() on 0-byte file = nil, want error")
+	}
+}
+
+func TestQueryBlocksDotCommandsAndAttach(t *testing.T) {
+	requireSQLite(t)
+	db := newRealDB(t, t.TempDir(), 1)
+	for _, sql := range []string{
+		".shell echo pwned",
+		"SELECT 1;\n.output /tmp/should-not-write",
+		"ATTACH DATABASE '/tmp/x.db' AS x; SELECT 1;",
+	} {
+		if _, err := query(context.Background(), db, sql); err == nil {
+			t.Errorf("query(%q) unexpectedly succeeded; expected rejection", sql)
+		}
+	}
+}

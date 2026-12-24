@@ -17,7 +17,12 @@ func (f *File) OpenDecompressor(r io.Reader) (io.ReadCloser, error) {
 
 	switch f.Compression {
 	case CompressionZstd:
-		decoder, err := zstd.NewReader(r)
+		// Limit decoder concurrency and memory window so parallel targets
+		// cannot spike RAM or fall victim to decompression bombs.
+		decoder, err := zstd.NewReader(r,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxMemory(128<<20),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("backup %q is not readable as zstd: %w", f.Path, err)
 		}

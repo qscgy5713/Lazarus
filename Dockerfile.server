@@ -1,11 +1,12 @@
 # Multi-stage build for Lazarus Control Plane server
-FROM golang:alpine AS build
+FROM golang:1.25-alpine AS build
+ARG VERSION=dev
 
 WORKDIR /src
-COPY go.mod go.sum* ./
-RUN go mod download || true
+COPY go.mod go.sum ./
+RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -ldflags "-s -w" -o /lazarus-server ./cmd/server
+RUN CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=${VERSION}" -o /lazarus-server ./cmd/server
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata \
@@ -20,6 +21,9 @@ COPY --from=build /lazarus-server /usr/local/bin/lazarus-server
 USER lazarus
 EXPOSE 8080
 VOLUME ["/data"]
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:8080/readyz >/dev/null || exit 1
 
 ENTRYPOINT ["lazarus-server"]
 CMD ["-addr", ":8080", "-state", "/data/lazarus-server.json"]

@@ -32,6 +32,9 @@ func main() {
 	historyLimit := flag.Int("history-limit", 1000, "drill history records retained per target")
 	retentionStr := flag.String("retention", getEnvOrDefault("RETENTION", "9600h"), "drop drill history and audit events older than this (default 400 days)")
 	leaseStr := flag.String("lease-timeout", getEnvOrDefault("LEASE_TIMEOUT", "2h"), "requeue a worker-claimed drill not reported within this long")
+	protectMetrics := flag.Bool("protect-metrics", os.Getenv("PROTECT_METRICS") == "true" || os.Getenv("PROTECT_METRICS") == "1", "require viewer authentication on /metrics when auth is enabled")
+	tlsCert := flag.String("tls-cert", os.Getenv("TLS_CERT_FILE"), "path to TLS certificate file to enable HTTPS")
+	tlsKey := flag.String("tls-key", os.Getenv("TLS_KEY_FILE"), "path to TLS private key file to enable HTTPS")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
@@ -45,22 +48,28 @@ func main() {
 	}
 
 	overdueThreshold, err := time.ParseDuration(*overdueStr)
-	if err != nil {
-		log.Fatalf("invalid overdue duration %q: %v", *overdueStr, err)
+	if err != nil || overdueThreshold <= 0 {
+		log.Fatalf("invalid overdue duration %q: must be a positive duration", *overdueStr)
 	}
 
 	alertInterval, err := time.ParseDuration(*alertIntervalStr)
-	if err != nil {
-		log.Fatalf("invalid alert interval %q: %v", *alertIntervalStr, err)
+	if err != nil || alertInterval <= 0 {
+		log.Fatalf("invalid alert interval %q: must be a positive duration", *alertIntervalStr)
 	}
 
 	retention, err := time.ParseDuration(*retentionStr)
-	if err != nil {
-		log.Fatalf("invalid retention %q: %v", *retentionStr, err)
+	if err != nil || retention <= 0 {
+		log.Fatalf("invalid retention %q: must be a positive duration", *retentionStr)
 	}
 	leaseTimeout, err := time.ParseDuration(*leaseStr)
-	if err != nil {
-		log.Fatalf("invalid lease timeout %q: %v", *leaseStr, err)
+	if err != nil || leaseTimeout <= 0 {
+		log.Fatalf("invalid lease timeout %q: must be a positive duration", *leaseStr)
+	}
+	if *historyLimit <= 0 {
+		log.Fatalf("invalid history limit %d: must be positive", *historyLimit)
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		log.Fatalf("both -tls-cert and -tls-key must be provided together")
 	}
 	var users []server.User
 	if *usersFile != "" {
@@ -84,16 +93,23 @@ func main() {
 		HistoryLimit:     *historyLimit,
 		Retention:        retention,
 		LeaseTimeout:     leaseTimeout,
+		ProtectMetrics:   *protectMetrics,
+		TLSCertFile:      *tlsCert,
+		TLSKeyFile:       *tlsKey,
 	})
 
+	scheme := "http"
+	if *tlsCert != "" {
+		scheme = "https"
+	}
 	fmt.Println("==========================================================")
 	fmt.Printf("⚡ Lazarus Control Plane — Disaster Recovery Dashboard (%s)\n", version)
 	displayURL := *addr
 	if strings.HasPrefix(displayURL, ":") {
 		displayURL = "localhost" + displayURL
 	}
-	fmt.Printf("   Web Dashboard : http://%s\n", displayURL)
-	fmt.Printf("   Report Webhook: http://%s/api/v1/reports\n", displayURL)
+	fmt.Printf("   Web Dashboard : %s://%s\n", scheme, displayURL)
+	fmt.Printf("   Report Webhook: %s://%s/api/v1/reports\n", scheme, displayURL)
 	fmt.Printf("   State File    : %s\n", *stateFile)
 	if *demoMode {
 		fmt.Println("   Demo Mode     : Active (Preloaded sample drill records)")
@@ -101,7 +117,7 @@ func main() {
 	if *apiKey != "" || *adminKey != "" || *viewerKey != "" || len(users) > 0 {
 		fmt.Printf("   Authentication: Enabled (%d named user(s); Bearer / X-Lazarus-Key / session cookie)\n", len(users))
 	} else {
-		fmt.Println("   Authentication: Open (No API Key set)")
+		fmt.Println("   Authentication: Open (No API Key set — WARNING: set ADMIN_KEY/VIEWER_KEY/USERS_FILE or bind 127.0.0.1 in production)")
 	}
 	fmt.Println("==========================================================")
 
@@ -128,6 +144,7 @@ func main() {
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("shutdown error: %v", err)
 		}
+		<-serverErr
 		fmt.Println("Server stopped.")
 	}
 }

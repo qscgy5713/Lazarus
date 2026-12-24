@@ -3,12 +3,15 @@
 package restore
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"lazarus/internal/backup"
@@ -16,6 +19,27 @@ import (
 	"lazarus/internal/decrypt"
 	"lazarus/internal/sandbox"
 )
+
+const maxRestoreOutputBytes = 4 * 1024 * 1024
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string { return c.buf.String() }
 
 // Options configures decryption keys and credentials for restore and patch replay.
 type Options struct {
@@ -51,6 +75,24 @@ func RunWithOptions(ctx context.Context, sb *sandbox.Sandbox, engine config.Engi
 		workFile = &cloned
 	}
 
+	// Open the plaintext/decompressed stream once to sniff magic bytes if
+	// the file was wrapped in encryption or compression (e.g. .dump.gpg or
+	// .dump.gz), so pg_dump custom-format archives aren't misrouted to psql.
+	if engine == config.EnginePostgres && workFile.Format == backup.FormatPlainSQL && (file.Encrypted || file.Compressed) {
+		sniffReader, sniffCloser, err := open(ctx, workFile, opts)
+		if err != nil {
+			return "", err
+		}
+		br := bufio.NewReaderSize(sniffReader, 16)
+		hdr, _ := br.Peek(5)
+		sniffCloser()
+		if string(hdr) == "PGDMP" {
+			cloned := *workFile
+			cloned.Format = backup.FormatPostgresCustom
+			workFile = &cloned
+		}
+	}
+
 	// Plain-SQL Postgres dumps reference the roles that owned the original
 	// database; create them first so a missing role doesn't fail a backup
 	// that's actually fine. pg_restore handles this itself via --no-owner.
@@ -73,25 +115,24 @@ func RunWithOptions(ctx context.Context, sb *sandbox.Sandbox, engine config.Engi
 	}
 	defer closer()
 
-	args, err := restoreCommand(engine, file)
+	args, err := restoreCommand(engine, workFile)
 	if err != nil {
 		return "", err
 	}
 
-	full := append([]string{"exec", "--interactive", sb.Name}, args...)
-	cmd := exec.CommandContext(ctx, "docker", full...)
-	cmd.Stdin = reader
-
-	out, err := cmd.CombinedOutput()
-	output := strings.TrimSpace(string(out))
+	stdout, stderr, err := execRestoreStream(ctx, sb, engine, reader, args)
+	output := combineTrimmed(stdout, stderr)
 	if err != nil {
 		return output, fmt.Errorf("restore failed: %w: %s", err, output)
 	}
 
-	// psql without ON_ERROR_STOP and pg_restore both exit 0 while printing
-	// errors, so an exit code alone would happily call a broken restore a
-	// success. Treat error output as failure.
-	if problem := findErrorLine(output); problem != "" {
+	// Check stderr for all engines; also check stdout for Redis --pipe which
+	// reports protocol/reply error counts on stdout while exiting 0.
+	checkText := stderr
+	if engine == config.EngineRedis {
+		checkText = output
+	}
+	if problem := findErrorLine(checkText); problem != "" {
 		return output, fmt.Errorf("restore reported errors: %s", problem)
 	}
 
@@ -100,66 +141,105 @@ func RunWithOptions(ctx context.Context, sb *sandbox.Sandbox, engine config.Engi
 
 // ApplyPatch replays an incremental or differential backup patch into an active sandbox.
 func ApplyPatch(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, patchFile *backup.File, opts Options) (string, error) {
-	reader, closer, err := open(ctx, patchFile, opts)
+	workFile := patchFile
+	if patchFile.Encrypted {
+		decryptedPath, cleanupDecrypt, err := decrypt.DecryptWithOptions(ctx, patchFile.Path, opts.GPGPassphrase, opts.AgeIdentity)
+		if err != nil {
+			return "", err
+		}
+		defer cleanupDecrypt()
+		cloned := *patchFile
+		cloned.Path = decryptedPath
+		cloned.Encrypted = false
+		workFile = &cloned
+	}
+
+	if engine == config.EnginePostgres && workFile.Format == backup.FormatPlainSQL && (patchFile.Encrypted || patchFile.Compressed) {
+		sniffReader, sniffCloser, err := open(ctx, workFile, opts)
+		if err != nil {
+			return "", fmt.Errorf("open incremental patch %s: %w", filepath.Base(patchFile.Path), err)
+		}
+		br := bufio.NewReaderSize(sniffReader, 16)
+		hdr, _ := br.Peek(5)
+		sniffCloser()
+		if string(hdr) == "PGDMP" {
+			cloned := *workFile
+			cloned.Format = backup.FormatPostgresCustom
+			workFile = &cloned
+		}
+	}
+
+	if engine == config.EnginePostgres && workFile.Format == backup.FormatPlainSQL {
+		scanReader, scanCloser, err := open(ctx, workFile, opts)
+		if err != nil {
+			return "", fmt.Errorf("open incremental patch %s: %w", filepath.Base(patchFile.Path), err)
+		}
+		roles := scanRoles(scanReader)
+		scanCloser()
+		if err := ensureRoles(ctx, sb, engine, roles); err != nil {
+			return "", err
+		}
+	}
+
+	reader, closer, err := open(ctx, workFile, opts)
 	if err != nil {
 		return "", fmt.Errorf("open incremental patch %s: %w", filepath.Base(patchFile.Path), err)
 	}
 	defer closer()
 
-	var args []string
-	switch engine {
-	case config.EnginePostgres:
-		if patchFile.Format == backup.FormatPostgresCustom {
-			args = []string{
-				"pg_restore",
-				"--username", sandbox.User(),
-				"--dbname", sandbox.DBName(),
-				"--no-owner", "--no-privileges",
-				"--exit-on-error",
-			}
-		} else {
-			args = []string{
-				"psql",
-				"--username", sandbox.User(),
-				"--dbname", sandbox.DBName(),
-				"--set", "ON_ERROR_STOP=1",
-				"--quiet",
-			}
-		}
-	case config.EngineMySQL:
-		args = []string{
-			"mysql",
-			"--user=root",
-			"--password=" + sandbox.Password(),
-			sandbox.DBName(),
-		}
-	case config.EngineRedis:
-		args = []string{"redis-cli", "--pipe"}
-	case config.EngineMongoDB:
-		args = []string{
-			"mongorestore",
-			"--username=" + sandbox.User(),
-			"--password=" + sandbox.Password(),
-			"--authenticationDatabase=admin",
-			"--archive",
-		}
-	default:
-		return "", fmt.Errorf("incremental patch replay not supported for %s", engine)
+	args, err := restoreCommand(engine, workFile)
+	if err != nil {
+		return "", fmt.Errorf("incremental patch replay not supported for %s: %w", engine, err)
 	}
 
-	full := append([]string{"exec", "--interactive", sb.Name}, args...)
-	cmd := exec.CommandContext(ctx, "docker", full...)
-	cmd.Stdin = reader
-
-	out, err := cmd.CombinedOutput()
-	output := strings.TrimSpace(string(out))
+	stdout, stderr, err := execRestoreStream(ctx, sb, engine, reader, args)
+	output := combineTrimmed(stdout, stderr)
 	if err != nil {
 		return output, fmt.Errorf("incremental patch replay failed: %w: %s", err, output)
 	}
-	if problem := findErrorLine(output); problem != "" {
+	checkText := stderr
+	if engine == config.EngineRedis {
+		checkText = output
+	}
+	if problem := findErrorLine(checkText); problem != "" {
 		return output, fmt.Errorf("incremental patch reported errors: %s", problem)
 	}
 	return output, nil
+}
+
+func execRestoreStream(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, reader io.Reader, args []string) (string, string, error) {
+	name := sb.ContainerName()
+	if name == "" {
+		return "", "", fmt.Errorf("sandbox is not running")
+	}
+	full := []string{"exec", "--interactive"}
+	if engine == config.EngineMySQL {
+		full = append(full, "-e", "MYSQL_PWD="+sandbox.Password())
+	}
+	full = append(full, name)
+	full = append(full, args...)
+
+	cmd := exec.CommandContext(ctx, "docker", full...)
+	cmd.Stdin = reader
+	stdout := &cappedBuffer{max: maxRestoreOutputBytes}
+	stderr := &cappedBuffer{max: maxRestoreOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+func combineTrimmed(stdout, stderr string) string {
+	s1 := strings.TrimSpace(stdout)
+	s2 := strings.TrimSpace(stderr)
+	switch {
+	case s1 == "":
+		return s2
+	case s2 == "":
+		return s1
+	default:
+		return s1 + "\n" + s2
+	}
 }
 
 // open returns a reader over file's plaintext, uncompressed content —
@@ -228,13 +308,12 @@ func restoreCommand(engine config.Engine, file *backup.File) ([]string, error) {
 		return []string{
 			"mysql",
 			"--user=root",
-			"--password=" + sandbox.Password(),
 			sandbox.DBName(),
 		}, nil
 
 	case config.EngineRedis:
 		if file.Format == backup.FormatRedisRDB {
-			return []string{"redis-check-rdb", "/data/dump.rdb"}, nil
+			return nil, fmt.Errorf("redis RDB backups must be mounted into the sandbox via redischeck, not streamed")
 		}
 		return []string{"redis-cli", "--pipe"}, nil
 
@@ -244,6 +323,7 @@ func restoreCommand(engine config.Engine, file *backup.File) ([]string, error) {
 			"--username=" + sandbox.User(),
 			"--password=" + sandbox.Password(),
 			"--authenticationDatabase=admin",
+			"--stopOnError",
 			"--archive",
 		}, nil
 
@@ -252,26 +332,47 @@ func restoreCommand(engine config.Engine, file *backup.File) ([]string, error) {
 	}
 }
 
-// errorMarkers are the prefixes psql/pg_restore/mysql/mongorestore use for real problems.
+// errorMarkers are the prefixes psql/pg_restore/mysql/mongorestore/redis-cli use for real problems.
 // Matching whole lines (rather than searching anywhere) keeps a table or
 // column innocently named "error_log" from tripping this.
 var errorMarkers = []string{
 	"ERROR:",
 	"FATAL:",
 	"PANIC:",
+	"psql: error:",
+	"psql: fatal:",
 	"pg_restore: error:",
+	"pg_restore: [archiver",
 	"ERROR ",
+	"mysql: [ERROR]",
 	"Failed: ",
 	"error restoring ",
+	"continuing through error:",
+	"ERR ",
+	"WRONGTYPE ",
 }
+
+var (
+	mongoTimestampPrefixRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\s+`)
+	psqlPrefixedErrorRe    = regexp.MustCompile(`^psql:[^:\n]*:(?:\d+:)?\s*(?:ERROR|FATAL|PANIC):`)
+	mongoDocsFailedRe      = regexp.MustCompile(`\b[1-9]\d*\s+document\(s\)\s+failed\s+to\s+restore\b`)
+	redisPipeErrorsRe      = regexp.MustCompile(`\berrors:\s*[1-9]\d*\b`)
+)
 
 func findErrorLine(output string) string {
 	for _, line := range strings.Split(output, "\n") {
 		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		normalized := mongoTimestampPrefixRe.ReplaceAllString(trimmed, "")
 		for _, marker := range errorMarkers {
-			if strings.HasPrefix(trimmed, marker) {
+			if strings.HasPrefix(trimmed, marker) || strings.HasPrefix(normalized, marker) {
 				return trimmed
 			}
+		}
+		if psqlPrefixedErrorRe.MatchString(trimmed) || mongoDocsFailedRe.MatchString(normalized) || redisPipeErrorsRe.MatchString(normalized) {
+			return trimmed
 		}
 	}
 	return ""

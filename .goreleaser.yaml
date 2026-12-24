@@ -1,8 +1,5 @@
 version: 2
-
-before:
-  hooks:
-    - go mod tidy
+project_name: Lazarus
 
 builds:
   - id: lazarus
@@ -49,7 +46,11 @@ archives:
       - README.md
       - LICENSE
       - lazarus.example.yml
-      - examples/**/*
+      - examples/completions/*
+      - examples/quickstart.sh
+      - examples/systemd/lazarus.service
+      - examples/systemd/lazarus.timer
+      - examples/k8s/cronjob.yaml
 
   - id: lazarus-server
     ids:

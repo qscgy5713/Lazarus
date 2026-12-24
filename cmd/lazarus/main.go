@@ -213,9 +213,15 @@ func runWorker(ctx context.Context, cfg *config.Config, targets []config.Target,
 	}
 	fmt.Printf("lazarus worker: polling control plane %s every %s (Ctrl+C to stop)\n", wc.baseURL, pollInterval)
 
-	// Heartbeats run on their own goroutine: a drill can take far longer than
-	// the control plane's 60s offline cutoff, and the poll loop below is
-	// blocked for the whole drill.
+	// Heartbeats run exclusively on one goroutine (with hbWake for immediate
+	// state transitions) so concurrent heartbeats can never arrive out of order.
+	hbWake := make(chan struct{}, 1)
+	triggerHB := func() {
+		select {
+		case hbWake <- struct{}{}:
+		default:
+		}
+	}
 	hbDone := make(chan struct{})
 	go func() {
 		defer close(hbDone)
@@ -227,6 +233,8 @@ func runWorker(ctx context.Context, cfg *config.Config, targets []config.Target,
 				return
 			case <-hbTicker.C:
 				wc.heartbeat(ctx)
+			case <-hbWake:
+				wc.heartbeat(ctx)
 			}
 		}
 	}()
@@ -234,13 +242,30 @@ func runWorker(ctx context.Context, cfg *config.Config, targets []config.Target,
 	pollTicker := time.NewTicker(pollInterval)
 	defer pollTicker.Stop()
 
+	cpReportURL := wc.baseURL + "/api/v1/reports"
+	// Check whether cfg.Notify already targets this exact control plane.
+	notifyTargetsCP := strings.EqualFold(cfg.Notify.Format, "lazarus") &&
+		strings.TrimRight(cfg.Notify.WebhookURL, "/") == cpReportURL
+	cpNotifier := notify.New(cfg.Notify.WebhookURL, notify.Format(cfg.Notify.Format), notify.When(cfg.Notify.When))
+
+	reportToCP := func(results []verify.Result) {
+		rCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		n := notify.New(cpReportURL, notify.FormatLazarus, notify.WhenAlways).WithAPIKey(wc.token)
+		if err := n.Send(rCtx, results); err != nil {
+			fmt.Fprintf(os.Stderr, "lazarus worker: WARNING: failed to report drill result to control plane: %v\n", err)
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			<-hbDone
 			fmt.Println("\nlazarus worker: shutting down, unregistering...")
 			wc.setTask("offline", "")
-			wc.heartbeat(context.Background())
+			unregCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			wc.heartbeat(unregCtx)
+			cancel()
 			return
 
 		case <-pollTicker.C:
@@ -264,17 +289,30 @@ func runWorker(ctx context.Context, cfg *config.Config, targets []config.Target,
 			}
 			if matched == nil {
 				fmt.Fprintf(os.Stderr, "lazarus worker: claimed target %q but not found in local config\n", name)
+				reportToCP([]verify.Result{{
+					Target: name,
+					Passed: false,
+					Stage:  verify.StageLocate,
+					Err:    fmt.Errorf("target %q claimed by worker %q but not found in local config", name, wID),
+				}})
 				continue
 			}
 
 			fmt.Printf("[%s] lazarus worker: claimed task -> executing drill for %q\n", time.Now().Format("15:04:05"), matched.Name)
 			wc.setTask("busy", matched.Name)
-			wc.heartbeat(ctx)
+			triggerHB()
 
-			runOnce(ctx, cfg, []config.Target{*matched}, st, keepOnFailure, asJSON, quiet, live, outputHTML)
+			_, results := runOnceWithResults(ctx, cfg, []config.Target{*matched}, st, keepOnFailure, asJSON, quiet, live, outputHTML)
+			// Skip reporting if the worker is shutting down (let the control
+			// plane requeue the lease to another worker instead of marking the
+			// backup FAILED), and don't double-report when cfg.Notify already
+			// delivered this exact result to the same control plane.
+			if ctx.Err() == nil && !(notifyTargetsCP && cpNotifier.ShouldSend(results)) {
+				reportToCP(results)
+			}
 
 			wc.setTask("online", "")
-			wc.heartbeat(ctx)
+			triggerHB()
 		}
 	}
 }
@@ -314,12 +352,20 @@ func (wc *workerClient) post(ctx context.Context, path string, payload any) (*ht
 	return wc.client.Do(req)
 }
 
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64*1024))
+	_ = body.Close()
+}
+
 func (wc *workerClient) registerWorker(ctx context.Context) error {
 	resp, err := wc.post(ctx, "/api/v1/workers/register", wc.register)
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("control plane returned status %d", resp.StatusCode)
 	}
@@ -342,11 +388,11 @@ func (wc *workerClient) heartbeat(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp.Body)
 	if resp.StatusCode == http.StatusNotFound && status != "offline" {
 		if err := wc.registerWorker(ctx); err == nil {
 			if resp, err := wc.post(ctx, "/api/v1/workers/heartbeat", payload); err == nil {
-				_ = resp.Body.Close()
+				drainAndClose(resp.Body)
 			}
 		}
 	}
@@ -363,7 +409,7 @@ func (wc *workerClient) poll(ctx context.Context, tags, targetNames []string) (s
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("control plane returned status %d", resp.StatusCode)
 	}
@@ -371,7 +417,7 @@ func (wc *workerClient) poll(ctx context.Context, tags, targetNames []string) (s
 		HasTask    bool   `json:"has_task"`
 		TargetName string `json:"target_name"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&pollRes); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&pollRes); err != nil {
 		return "", fmt.Errorf("decode poll response: %w", err)
 	}
 	if !pollRes.HasTask {
@@ -381,6 +427,11 @@ func (wc *workerClient) poll(ctx context.Context, tags, targetNames []string) (s
 }
 
 func runOnce(ctx context.Context, cfg *config.Config, targets []config.Target, st *state.State, keepOnFailure, asJSON, quiet, live bool, outputHTML string) bool {
+	ok, _ := runOnceWithResults(ctx, cfg, targets, st, keepOnFailure, asJSON, quiet, live, outputHTML)
+	return ok
+}
+
+func runOnceWithResults(ctx context.Context, cfg *config.Config, targets []config.Target, st *state.State, keepOnFailure, asJSON, quiet, live bool, outputHTML string) (bool, []verify.Result) {
 	enableLive := live && !asJSON && !quiet && ui.IsTerminal(os.Stdout)
 	tracker := ui.NewTracker(os.Stdout, targets, enableLive)
 	tracker.Start()
@@ -401,9 +452,13 @@ func runOnce(ctx context.Context, cfg *config.Config, targets []config.Target, s
 
 	if outputHTML != "" {
 		if f, err := os.Create(outputHTML); err == nil {
-			_ = report.HTML(f, results, "Lazarus Disaster Recovery Audit Report")
-			_ = f.Close()
-			if !asJSON && !quiet {
+			htmlErr := report.HTML(f, results, "Lazarus Disaster Recovery Audit Report")
+			closeErr := f.Close()
+			if htmlErr != nil {
+				fmt.Fprintf(os.Stderr, "lazarus: WARNING: failed to write HTML report %q: %v\n", outputHTML, htmlErr)
+			} else if closeErr != nil {
+				fmt.Fprintf(os.Stderr, "lazarus: WARNING: failed to close HTML report %q: %v\n", outputHTML, closeErr)
+			} else if !asJSON && !quiet {
 				fmt.Fprintf(os.Stderr, "lazarus: generated HTML audit report at %s\n", outputHTML)
 			}
 		} else {
@@ -413,7 +468,7 @@ func runOnce(ctx context.Context, cfg *config.Config, targets []config.Target, s
 
 	sendNotification(ctx, cfg.Notify, results)
 	_ = report.WriteGitHubStepSummaryIfPresent(results)
-	return allPassed
+	return allPassed, results
 }
 
 func runDaemon(ctx context.Context, cfg *config.Config, targets []config.Target, st *state.State, keepOnFailure, asJSON, quiet, live bool, outputHTML string, overrideInterval time.Duration) {
@@ -421,7 +476,11 @@ func runDaemon(ctx context.Context, cfg *config.Config, targets []config.Target,
 
 	fmt.Printf("lazarus: daemon mode active — %d target(s) (Ctrl+C to stop)\n", len(targets))
 	for _, p := range plans {
-		fmt.Printf("  - %s: %s, next run %s\n", p.target.Name, p.describe(defaultInterval), p.next.Format("2006-01-02 15:04"))
+		nextDesc := "never (no future match)"
+		if !p.next.IsZero() {
+			nextDesc = p.next.Format("2006-01-02 15:04")
+		}
+		fmt.Printf("  - %s: %s, next run %s\n", p.target.Name, p.describe(defaultInterval), nextDesc)
 	}
 
 	timer := time.NewTimer(0)
@@ -440,7 +499,7 @@ func runDaemon(ctx context.Context, cfg *config.Config, targets []config.Target,
 		case now := <-timer.C:
 			var due []config.Target
 			for i := range plans {
-				if !plans[i].next.After(now) {
+				if !plans[i].next.IsZero() && !plans[i].next.After(now) {
 					due = append(due, plans[i].target)
 					plans[i].advance(now, defaultInterval)
 				}
@@ -704,16 +763,25 @@ func filterByTag(targets []config.Target, tag string) ([]config.Target, error) {
 }
 
 func inspectCommand(args []string) {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: lazarus inspect <backup-path-or-glob> [--json]")
-		os.Exit(2)
-	}
-	path := args[0]
+	var path string
 	asJSON := false
-	for _, a := range args[1:] {
-		if a == "--json" {
+	for _, a := range args {
+		switch a {
+		case "--json", "-json":
 			asJSON = true
+		default:
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "lazarus inspect: unknown flag %q\nUsage: lazarus inspect [--json] <backup-path-or-glob>\n", a)
+				os.Exit(2)
+			}
+			if path == "" {
+				path = a
+			}
 		}
+	}
+	if path == "" {
+		fmt.Fprintln(os.Stderr, "Usage: lazarus inspect [--json] <backup-path-or-glob>")
+		os.Exit(2)
 	}
 
 	rep, err := inspect.InspectFile(path)
@@ -772,7 +840,7 @@ targets:
         sql: "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"
         expect_min: 1
 `
-	if err := os.WriteFile(targetFile, []byte(content), 0644); err != nil {
+	if err := os.WriteFile(targetFile, []byte(content), 0o600); err != nil {
 		fmt.Fprintf(os.Stderr, "lazarus init: %v\n", err)
 		os.Exit(1)
 	}
@@ -787,13 +855,23 @@ func exportCommand(args []string) {
 	title := fs.String("title", "Lazarus Disaster Recovery Audit Report", "audit report title")
 	_ = fs.Parse(args)
 
+	fmtLower := strings.ToLower(*format)
+	if fmtLower != "html" && fmtLower != "md" {
+		fmt.Fprintf(os.Stderr, "lazarus export: unsupported format %q (expected html or md)\n", *format)
+		os.Exit(2)
+	}
+
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "lazarus export: %v\n", err)
 		os.Exit(2)
 	}
 
-	st, _ := state.Load(cfg.StateFile)
+	st, err := state.Load(cfg.StateFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lazarus export: WARNING: could not load state file %q: %v\n", cfg.StateFile, err)
+		st = state.New()
+	}
 	if st == nil {
 		st = state.New()
 	}
@@ -829,15 +907,21 @@ func exportCommand(args []string) {
 		fmt.Fprintf(os.Stderr, "lazarus export: failed to create file %q: %v\n", *outputPath, err)
 		os.Exit(1)
 	}
-	defer f.Close()
 
-	if strings.ToLower(*format) == "html" {
-		if err := report.HTML(f, results, *title); err != nil {
-			fmt.Fprintf(os.Stderr, "lazarus export: %v\n", err)
-			os.Exit(1)
-		}
+	var writeErr error
+	if fmtLower == "html" {
+		writeErr = report.HTML(f, results, *title)
 	} else {
-		_ = report.StepSummary(f, results)
+		writeErr = report.StepSummary(f, results)
+	}
+	closeErr := f.Close()
+	if writeErr != nil {
+		fmt.Fprintf(os.Stderr, "lazarus export: %v\n", writeErr)
+		os.Exit(1)
+	}
+	if closeErr != nil {
+		fmt.Fprintf(os.Stderr, "lazarus export: close %q: %v\n", *outputPath, closeErr)
+		os.Exit(1)
 	}
 
 	fmt.Printf("✓ Lazarus: successfully exported %s disaster recovery audit report to %s\n", *format, *outputPath)

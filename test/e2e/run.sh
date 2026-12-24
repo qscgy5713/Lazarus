@@ -4,7 +4,7 @@
 # real worker. Unit tests can't catch the class of bugs this covers (client
 # output quirks, signing against real S3/Azure/GCS servers, RBAC wiring).
 #
-# Requires: docker, go, sqlite3, gpg, age, curl, python3.
+# Requires: docker, go, sqlite3, gpg, age, curl (>= 7.75.0 for --aws-sigv4), python3.
 # Optional: E2E_SKIP_MONGO=1 skips MongoDB (its image is ~700MB).
 set -euo pipefail
 
@@ -13,15 +13,40 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/lazarus-e2e.XXXXXX")"
 PREFIX="lz-e2e-$$"
 CP_PORT="${E2E_CP_PORT:-18090}"
 CP="http://127.0.0.1:${CP_PORT}"
+SERVER_PID=""
 PIDS=()
+START_EPOCH="$(date +%s)"
 
 log() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 fail() { printf '\n\033[1;31mE2E FAILED: %s\033[0m\n' "$*" >&2; exit 1; }
 
+rm_containers() {
+  local ids
+  ids="$("$@" 2>/dev/null || true)"
+  if [ -n "$ids" ]; then
+    # shellcheck disable=SC2086
+    docker rm -f -v $ids >/dev/null 2>&1 || true
+  fi
+}
+
+# Only remove sandbox containers created after this E2E run began so concurrent
+# Lazarus drills on a shared machine are never disrupted.
+rm_e2e_sandboxes() {
+  local id ts
+  while IFS=$'\t' read -r id ts; do
+    [ -n "$id" ] || continue
+    if [ -n "$ts" ] && [ "$ts" -ge "$START_EPOCH" ] 2>/dev/null; then
+      docker rm -f -v "$id" </dev/null >/dev/null 2>&1 || true
+    fi
+  done < <(docker ps -a --filter "label=lazarus.sandbox=true" --format '{{.ID}}	{{.Label "lazarus.created_at"}}' 2>/dev/null || true)
+}
+
 cleanup() {
-  for pid in "${PIDS[@]:-}"; do kill "$pid" 2>/dev/null || true; done
-  docker ps -aq --filter "name=${PREFIX}" | xargs -r docker rm -f >/dev/null 2>&1 || true
-  docker ps -aq --filter "label=lazarus.sandbox=true" | xargs -r docker rm -f >/dev/null 2>&1 || true
+  if (( ${#PIDS[@]} )); then
+    for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+  fi
+  rm_containers docker ps -aq --filter "name=${PREFIX}"
+  rm_e2e_sandboxes
   # Emulators run as root on Linux, so files they wrote under $WORK aren't
   # removable by the runner user; delete those from inside a container.
   if ! rm -rf "$WORK" 2>/dev/null; then
@@ -29,6 +54,8 @@ cleanup() {
     rm -rf "$WORK" 2>/dev/null || true
   fi
 }
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 for bin in docker go sqlite3 gpg age curl python3; do
@@ -78,7 +105,7 @@ if [ "${E2E_SKIP_MONGO:-}" != 1 ]; then
 fi
 
 # Source databases have done their job; free the CPU/RAM for the sandboxes.
-docker ps -aq --filter "name=${PREFIX}-" | xargs -r docker rm -f >/dev/null 2>&1 || true
+rm_containers docker ps -aq --filter "name=${PREFIX}-"
 
 sqlite3 "$BK/app.db" "CREATE TABLE tenants(id integer primary key, n text); INSERT INTO tenants(n) VALUES ('a'),('b');"
 echo pass | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 -c -o "$BK/app.db.gpg" "$BK/app.db" 2>/dev/null
@@ -89,9 +116,9 @@ mkdir -p "$WORK/chaos"; cp "$BK/app.db" "$WORK/chaos/c-old.db"; touch -t 2026010
 log "Starting S3 (versitygw), GCS (fake-gcs-server) and Azure (Azurite) emulators"
 mkdir -p "$WORK/s3data" "$WORK/gcsdata/lz-bucket/nested"
 cp "$BK/pg.sql.gz" "$WORK/gcsdata/lz-bucket/nested/pg dump.sql.gz"
-docker run -d --name "${PREFIX}-s3" -p 19100:7070 -e ROOT_ACCESS_KEY=lzaccess -e ROOT_SECRET_KEY=lzsecret123 -v "$WORK/s3data:/data" versity/versitygw posix --nometa /data >/dev/null
-docker run -d --name "${PREFIX}-gcs" -p 14543:4443 -v "$WORK/gcsdata:/data" fsouza/fake-gcs-server -scheme http -public-host localhost:14543 >/dev/null
-docker run -d --name "${PREFIX}-az" -p 10100:10000 mcr.microsoft.com/azure-storage/azurite azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck --loose >/dev/null
+docker run -d --name "${PREFIX}-s3" -p 127.0.0.1:19100:7070 -e ROOT_ACCESS_KEY=lzaccess -e ROOT_SECRET_KEY=lzsecret123 -v "$WORK/s3data:/data" versity/versitygw posix --nometa /data >/dev/null
+docker run -d --name "${PREFIX}-gcs" -p 127.0.0.1:14543:4443 -v "$WORK/gcsdata:/data" fsouza/fake-gcs-server -scheme http -public-host 127.0.0.1:14543 >/dev/null
+docker run -d --name "${PREFIX}-az" -p 127.0.0.1:10100:10000 mcr.microsoft.com/azure-storage/azurite azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck --loose >/dev/null
 AZKEY="Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==" # Azurite's public dev key
 wait_for 30 curl -fs "http://127.0.0.1:14543/storage/v1/b/lz-bucket/o" || fail "fake-gcs not ready"
 wait_for 30 curl -s -o /dev/null "http://127.0.0.1:19100" || fail "versitygw not ready"
@@ -107,7 +134,8 @@ users:
 EOF
 "$WORK/lazarus-server" -addr "127.0.0.1:${CP_PORT}" -admin-key adm-e2e -viewer-key view-e2e -users-file "$WORK/users.yml" \
   -state "$WORK/server.json" >"$WORK/server.log" 2>&1 &
-PIDS+=($!)
+SERVER_PID=$!
+PIDS+=($SERVER_PID)
 wait_for 15 curl -fs "$CP/healthz" || fail "control plane did not start"
 
 MONGO_TARGET=""
@@ -246,7 +274,7 @@ wait_for 20 claimed || fail "worker did not claim pg-custom"
 # Kill the worker mid-drill: the lease must be requeued once it's offline.
 kill -9 "$WORKER_PID"
 wait "$WORKER_PID" 2>/dev/null || true
-docker ps -q --filter "label=lazarus.sandbox=true" | xargs -r docker rm -f >/dev/null 2>&1 || true
+rm_e2e_sandboxes
 pending() { [ "$(json_get "$CP/api/v1/targets" "[t for t in d if t['name']=='pg-custom'][0].get('trigger_pending',False)")" = True ]; }
 wait_for 120 pending || fail "lease was not requeued after worker died"
 [ "$(json_get "$CP/api/v1/targets" "[t for t in d if t['name']=='mysql'][0].get('trigger_pending',False)")" = True ] || fail "trigger for a target the worker lacks was consumed"
@@ -260,7 +288,6 @@ log "Graceful shutdown with an open SSE stream"
 curl -sN -H "Authorization: Bearer view-e2e" "$CP/api/v1/stream" >/dev/null &
 PIDS+=($!)
 sleep 1
-SERVER_PID="${PIDS[0]}"
 start=$SECONDS
 kill -TERM "$SERVER_PID"
 while kill -0 "$SERVER_PID" 2>/dev/null; do sleep 0.2; done

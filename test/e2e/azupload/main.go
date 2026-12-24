@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"strings"
 	"time"
 )
+
+var httpClient = &http.Client{Timeout: 30 * time.Second}
 
 func main() {
 	if len(os.Args) != 7 {
@@ -34,19 +37,21 @@ func main() {
 		fail(err)
 	}
 
-	// Creating an existing container returns 409, which is fine.
-	send(kb, account, http.MethodPut, endpoint+"/"+container+"?restype=container", nil, "", "\nrestype:container")
+	// Creating an existing container returns 409; anything other than 201/409 is an error.
+	if code, body := send(kb, account, http.MethodPut, endpoint+"/"+container+"?restype=container", nil, "", "\nrestype:container"); code != http.StatusCreated && code != http.StatusConflict {
+		fail(fmt.Errorf("create container returned %d: %s", code, body))
+	}
 
 	segs := strings.Split(blob, "/")
 	for i, s := range segs {
 		segs[i] = url.PathEscape(s)
 	}
-	if code := send(kb, account, http.MethodPut, endpoint+"/"+container+"/"+strings.Join(segs, "/"), data, "BlockBlob", ""); code != http.StatusCreated {
-		fail(fmt.Errorf("upload returned %d", code))
+	if code, body := send(kb, account, http.MethodPut, endpoint+"/"+container+"/"+strings.Join(segs, "/"), data, "BlockBlob", ""); code != http.StatusCreated {
+		fail(fmt.Errorf("upload returned %d: %s", code, body))
 	}
 }
 
-func send(key []byte, account, method, rawURL string, body []byte, blobType, canonQuery string) int {
+func send(key []byte, account, method, rawURL string, body []byte, blobType, canonQuery string) (int, string) {
 	req, err := http.NewRequest(method, rawURL, bytes.NewReader(body))
 	if err != nil {
 		fail(err)
@@ -68,12 +73,13 @@ func send(key []byte, account, method, rawURL string, body []byte, blobType, can
 	h := hmac.New(sha256.New, key)
 	h.Write([]byte(sts))
 	req.Header.Set("Authorization", "SharedKey "+account+":"+base64.StdEncoding.EncodeToString(h.Sum(nil)))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		fail(err)
 	}
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
-	return resp.StatusCode
+	return resp.StatusCode, strings.TrimSpace(string(respBody))
 }
 
 func fail(err error) {

@@ -25,6 +25,9 @@ func HTML(w io.Writer, results []verify.Result, reportTitle string) error {
 		hostname = "runner-host"
 	}
 
+	sw := &stickyWriter{w: w}
+	w = sw
+
 	passed, failed := tally(results)
 	total := passed + failed
 	allPassed := failed == 0
@@ -32,7 +35,11 @@ func HTML(w io.Writer, results []verify.Result, reportTitle string) error {
 	overallStatus := "ALL DRILLS PASSED"
 	overallColor := "#10b981"
 	overallBadgeBg := "#064e3b"
-	if !allPassed {
+	if total == 0 {
+		overallStatus = "NO TARGETS"
+		overallColor = "#94a3b8"
+		overallBadgeBg = "#1e293b"
+	} else if !allPassed {
 		overallStatus = fmt.Sprintf("FAILED (%d ERRORS)", failed)
 		overallColor = "#f43f5e"
 		overallBadgeBg = "#4c0519"
@@ -227,7 +234,7 @@ func HTML(w io.Writer, results []verify.Result, reportTitle string) error {
 		failed,
 		func() float64 {
 			if total == 0 {
-				return 100.0
+				return 0.0
 			}
 			return float64(passed) / float64(total) * 100.0
 		}(),
@@ -357,10 +364,18 @@ func HTML(w io.Writer, results []verify.Result, reportTitle string) error {
 
 		if r.SchemaDrift != nil {
 			if r.SchemaDrift.HasCriticalDrift {
+				missingStr := html.EscapeString(strings.Join(r.SchemaDrift.MissingTables, ", "))
+				if missingStr == "" {
+					missingStr = "none"
+				}
+				emptyStr := html.EscapeString(strings.Join(r.SchemaDrift.EmptyTables, ", "))
+				if emptyStr == "" {
+					emptyStr = "none"
+				}
 				fmt.Fprintf(w, `        <div class="alert-box alert-warn">
-          <strong>⚠️ Schema Drift Detected:</strong> Verified %d tables. Missing tables: %v, Empty tables: %v
+          <strong>⚠️ Schema Drift Detected:</strong> Verified %d tables. Missing tables: %s, Empty tables: %s
         </div>
-`, r.SchemaDrift.TotalTables, r.SchemaDrift.MissingTables, r.SchemaDrift.EmptyTables)
+`, r.SchemaDrift.TotalTables, missingStr, emptyStr)
 			} else {
 				fmt.Fprintf(w, `        <p style="font-size: 12px; color: #64748b; margin-bottom: 8px;">
           Schema Introspection: %d tables verified against baseline (zero table drift).
@@ -411,6 +426,9 @@ func HTML(w io.Writer, results []verify.Result, reportTitle string) error {
 			for _, c := range r.Checks {
 				resCol := "#34d399"
 				resLabel := fmt.Sprintf("✓ OK (= %d)", c.Value)
+				if c.IsRPOCheck {
+					resLabel = fmt.Sprintf("✓ OK (lag %s)", c.RPOLag.Round(time.Second))
+				}
 				if !c.Passed {
 					resCol = "#fb7185"
 					resLabel = fmt.Sprintf("✗ FAIL: %s", c.Reason)
@@ -454,5 +472,5 @@ func HTML(w io.Writer, results []verify.Result, reportTitle string) error {
 </html>
 `)
 
-	return nil
+	return sw.err
 }

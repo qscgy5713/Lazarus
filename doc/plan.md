@@ -10,12 +10,13 @@
   - `RoleAdmin`：具備手動觸發演練 (`trigger`)、維護靜音 (`mute`)、註冊邊緣節點 (`register worker`) 與全功能操作權限。
   - `RoleViewer`：唯讀審計角色，僅允許檢視儀表板、即時日誌流、下載 CSV 報告與 PDF 合規證書。
 - **向下相容**：Control Plane 若未配置 `AdminKey` 與 `ViewerKey`，預設開放給予管理權限，確保既有 CI/CD 與本機開發無縫升級。
-- **Web 控制台整合**：頂部導覽列提供「🔑 Admin/Viewer」狀態與 Token 輸入對話框，儲存於瀏覽器 localStorage，未解鎖時阻止非 Admin 行為。
+- **Web 控制台整合**：頂部導覽列提供「🔑 Admin/Viewer」狀態與登入對話框，透過 `/api/v1/auth/login` 換取 HttpOnly + SameSite=Strict session cookie（12h），寫入請求附帶 `X-Lazarus-CSRF` 標頭，並搭配同 IP 認證失敗限流；金鑰本身不存放在瀏覽器 localStorage。
 
 ### 2. 分散式邊緣 Worker 註冊與任務調度 (Distributed Worker Registry & Dispatch)
 - **邊緣 Runner 常駐模式**：支援 `lazarus --worker --control-plane=http://...`，自動向 Control Plane 註冊主機名稱、版本與支援之目標標籤 (Tags)。
-- **心跳監控與過期踢除**：Worker 每 10 秒發送心跳維護在線狀態；Control Plane 超過 60 秒未收到心跳自動轉為 `offline`。
-- **動態任務認領**：Web 控制台觸發「⚡ Run Drill」時標記 `TriggerPending`，Worker 輪詢 `/api/v1/workers/poll` 認領符合標籤的任務並在沙盒中執行。
+- **心跳監控與租約重派**：Worker 每 10 秒發送心跳維護在線狀態；Control Plane 超過 60 秒未收到心跳自動轉為 `offline`，並於 worker 離線或超過 `-lease-timeout`（預設 2h）時自動將任務重新排隊（寫入操作稽核日誌）。
+- **動態任務認領與強制回報**：Web 控制台觸發「⚡ Run Drill」時標記 `TriggerPending`，Worker 以 POST `/api/v1/workers/poll` 傳送本地設定的 target 名稱清單精準認領並在沙盒中執行，演練完成後自動向 Control Plane 回報結果並釋放租約。
+- **具名使用者與操作稽核**：支援 `-users-file`（支援 `key_sha256`）與 `/api/v1/audit`、`/api/v1/export/audit.csv`、Web UI「🧾 Audit Log」，稽核紀錄與演練歷史均持久化（預設保留 1000 筆 / 400 天）。
 - **Web 視覺化拓撲**：Web 控制台提供「👷 Workers」面板，即時呈現各邊緣節點的在線狀態、版本與當前執行任務。
 - **Prometheus SRE 監控**：暴露 `lazarus_workers_online` 與 `lazarus_workers_total` 企業級指標。
 

@@ -683,3 +683,37 @@ func TestFallbackRecoveryTriggersOnFailureNotification(t *testing.T) {
 		t.Errorf("message lacks fallback details: %q", msg)
 	}
 }
+
+func TestPagerDutyDedupKeyOnTriggerAndResolve(t *testing.T) {
+	n := New("https://events.pagerduty.com/v2/enqueue", FormatPagerDuty, WhenAlways).WithAPIKey("rk-test")
+	failPayload := n.buildPagerDuty([]verify.Result{{Target: "db-a", Passed: false, Stage: verify.StageRestore}})
+	passPayload := n.buildPagerDuty([]verify.Result{{Target: "db-a", Passed: true, Stage: verify.StageDone}})
+
+	if failPayload.EventAction != "trigger" || passPayload.EventAction != "resolve" {
+		t.Fatalf("actions = (%q, %q), want (trigger, resolve)", failPayload.EventAction, passPayload.EventAction)
+	}
+	if failPayload.DedupKey == "" || failPayload.DedupKey != passPayload.DedupKey {
+		t.Fatalf("dedup_key mismatch: fail=%q pass=%q", failPayload.DedupKey, passPayload.DedupKey)
+	}
+}
+
+func TestTelegramHTMLEscapeRespectsLimitAndFallbackHTMLBadge(t *testing.T) {
+	escaped := htmlEscapeTruncate(strings.Repeat("<&>", 1500), 3800)
+	if len([]rune(escaped)) > 3800 {
+		t.Fatalf("escaped telegram summary exceeded limit: %d runes", len([]rune(escaped)))
+	}
+	if strings.HasSuffix(strings.TrimSuffix(escaped, truncateSuffix), "&") {
+		t.Fatalf("escaped telegram summary split an HTML entity")
+	}
+
+	html := buildHTMLReport([]verify.Result{{
+		Target:       "orders",
+		Passed:       true,
+		Stage:        verify.StageDone,
+		FallbackUsed: true,
+		FallbackRPO:  2 * time.Hour,
+	}})
+	if !strings.Contains(html, ">FALLBACK<") || !strings.Contains(html, "RPO 2h0m0s") {
+		t.Errorf("HTML report missing FALLBACK badge or RPO detail")
+	}
+}

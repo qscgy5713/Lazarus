@@ -118,6 +118,31 @@ func TestFindErrorLine(t *testing.T) {
 			output: "CREATE TABLE\nCOPY 3\n-- inserting into error_log\n",
 			want:   false,
 		},
+		{
+			name:   "mongorestore timestamped failure",
+			output: "2026-10-07T10:00:00.000+0000\tFailed: restore error: corrupt archive\n",
+			want:   true,
+		},
+		{
+			name:   "mongorestore failed documents summary",
+			output: "2026-10-07T10:00:00.000+0000\t0 document(s) restored successfully. 5 document(s) failed to restore.\n",
+			want:   true,
+		},
+		{
+			name:   "redis pipe errors summary",
+			output: "All data transferred. Waiting for the last reply...\nLast reply received from server.\nerrors: 3, replies: 10\n",
+			want:   true,
+		},
+		{
+			name:   "psql 12+ prefixed error",
+			output: "psql:<stdin>:42: ERROR: syntax error at or near \"BROKEN\"\n",
+			want:   true,
+		},
+		{
+			name:   "psql 12+ prefixed notice must not fail restore",
+			output: "psql:<stdin>:5: NOTICE:  table \"foo\" does not exist, skipping\n",
+			want:   false,
+		},
 	}
 
 	for _, tc := range cases {

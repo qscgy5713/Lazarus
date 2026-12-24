@@ -5,12 +5,35 @@ Description=Verify database backups with Lazarus
 Wants=docker.service
 After=docker.service
 
+# Prerequisites:
+#   sudo useradd -r -s /bin/false lazarus
+#   sudo mkdir -p /var/lib/lazarus /opt/lazarus
+#   sudo chown lazarus:lazarus /var/lib/lazarus
+#   sudo chmod 0640 /opt/lazarus/lazarus.env && sudo chown root:lazarus /opt/lazarus/lazarus.env
+#   # If verifying Docker-backed engines, add SupplementaryGroups=docker below
+#   # (note: docker group access is root-equivalent on the host).
+
 [Service]
 Type=oneshot
-WorkingDirectory=/opt/lazarus
+User=lazarus
+Group=lazarus
+# SupplementaryGroups=docker
+WorkingDirectory=/var/lib/lazarus
 ExecStart=/opt/lazarus/lazarus --config /opt/lazarus/lazarus.yml
-# The webhook URL and any GPG passphrase are secrets — keep them out of this
+TimeoutStartSec=2h
+# The webhook URL and any GPG/age passphrase are secrets — keep them out of this
 # unit file (which ends up world-readable in /etc/systemd/system) and out
-# of lazarus.yml (which has no field for either). EnvironmentFile keeps
-# them in one place with its own tighter permissions instead.
+# of lazarus.yml. Use chmod 640 root:lazarus on lazarus.env; remove the leading
+# '-' once the file is created so a missing env file fails closed.
 EnvironmentFile=-/opt/lazarus/lazarus.env
+
+# Security hardening
+# NOTE: Do NOT enable PrivateTmp=true if verifying Redis RDB targets via host
+# dockerd, because the host daemon cannot see bind-mounted /tmp/lazarus-redis-*
+# paths inside a private mount namespace. Enable PrivateTmp=true only for
+# SQLite-only deployments.
+# Add any configured cloud download directories to ReadWritePaths below.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/lazarus /tmp

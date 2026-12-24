@@ -35,8 +35,26 @@ type Downloader struct {
 
 // New creates a new Downloader.
 func New() *Downloader {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 30 * time.Second
 	return &Downloader{
-		client:  &http.Client{},
+		client: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if len(via) > 0 {
+					if strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+						return fmt.Errorf("refusing insecure redirect downgrade from https to %s", req.URL.Scheme)
+					}
+					if !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+						req.Header.Del("Authorization")
+					}
+				}
+				return nil
+			},
+		},
 		baseURL: "https://storage.googleapis.com",
 	}
 }
@@ -60,6 +78,9 @@ func (d *Downloader) Download(ctx context.Context, cfg *config.GCSConfig, destPa
 	}
 	if cfg.Bucket == "" {
 		return fmt.Errorf("gcs bucket is required")
+	}
+	if cfg.Bucket == "." || cfg.Bucket == ".." || strings.Contains(cfg.Bucket, "..") || strings.ContainsAny(cfg.Bucket, "/\\ \t\r\n") {
+		return fmt.Errorf("invalid gcs bucket name %q", cfg.Bucket)
 	}
 	if cfg.Object == "" {
 		return fmt.Errorf("gcs object is required")
@@ -131,7 +152,6 @@ func (d *Downloader) Download(ctx context.Context, cfg *config.GCSConfig, destPa
 		return fmt.Errorf("close temp file: %w", err)
 	}
 
-	_ = os.Chmod(tmpPath, 0644)
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		return fmt.Errorf("move completed download to dest %q: %w", destPath, err)
 	}
@@ -148,18 +168,45 @@ type serviceAccountKey struct {
 	TokenURI    string `json:"token_uri"`
 }
 
-var tokenCache struct {
-	sync.Mutex
+type cachedToken struct {
 	token     string
 	expiresAt time.Time
 }
 
+var tokenCache = struct {
+	sync.Mutex
+	entries map[string]cachedToken
+}{
+	entries: make(map[string]cachedToken),
+}
+
+func validateTokenURI(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid token_uri: %w", err)
+	}
+	host := strings.ToLower(u.Hostname())
+	if u.Scheme == "https" && (host == "oauth2.googleapis.com" || strings.HasSuffix(host, ".googleapis.com") || host == "accounts.google.com") {
+		return nil
+	}
+	// Allow loopback HTTP/HTTPS for local emulators and unit tests.
+	if (u.Scheme == "http" || u.Scheme == "https") && (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+		return nil
+	}
+	return fmt.Errorf("refusing untrusted token_uri %q (must be a Google OAuth HTTPS endpoint)", raw)
+}
+
 func getAccessToken(ctx context.Context, client *http.Client, credsFile string) (string, error) {
+	fi, err := os.Stat(credsFile)
+	if err != nil {
+		return "", err
+	}
+	cacheKey := fmt.Sprintf("%s|%d|%d", filepath.Clean(credsFile), fi.Size(), fi.ModTime().UnixNano())
+	nowTime := time.Now()
 	tokenCache.Lock()
-	if tokenCache.token != "" && time.Now().Before(tokenCache.expiresAt) {
-		tok := tokenCache.token
+	if entry, ok := tokenCache.entries[cacheKey]; ok && entry.token != "" && nowTime.Before(entry.expiresAt) {
 		tokenCache.Unlock()
-		return tok, nil
+		return entry.token, nil
 	}
 	tokenCache.Unlock()
 
@@ -173,6 +220,14 @@ func getAccessToken(ctx context.Context, client *http.Client, credsFile string) 
 	}
 	if sa.ClientEmail == "" || sa.PrivateKey == "" {
 		return "", fmt.Errorf("invalid service account json")
+	}
+
+	tokenURI := sa.TokenURI
+	if tokenURI == "" {
+		tokenURI = "https://oauth2.googleapis.com/token"
+	}
+	if err := validateTokenURI(tokenURI); err != nil {
+		return "", err
 	}
 
 	block, _ := pem.Decode([]byte(sa.PrivateKey))
@@ -190,8 +245,23 @@ func getAccessToken(ctx context.Context, client *http.Client, credsFile string) 
 
 	now := time.Now().Unix()
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
-	claimsJSON := fmt.Sprintf(`{"iss":"%s","scope":"https://www.googleapis.com/auth/devstorage.read_only","aud":"https://oauth2.googleapis.com/token","exp":%d,"iat":%d}`, sa.ClientEmail, now+3600, now)
-	claims := base64.RawURLEncoding.EncodeToString([]byte(claimsJSON))
+	claimsPayload, err := json.Marshal(struct {
+		Iss   string `json:"iss"`
+		Scope string `json:"scope"`
+		Aud   string `json:"aud"`
+		Exp   int64  `json:"exp"`
+		Iat   int64  `json:"iat"`
+	}{
+		Iss:   sa.ClientEmail,
+		Scope: "https://www.googleapis.com/auth/devstorage.read_only",
+		Aud:   tokenURI,
+		Exp:   now + 3600,
+		Iat:   now,
+	})
+	if err != nil {
+		return "", fmt.Errorf("marshal jwt claims: %w", err)
+	}
+	claims := base64.RawURLEncoding.EncodeToString(claimsPayload)
 
 	sigInput := header + "." + claims
 	hash := sha256.Sum256([]byte(sigInput))
@@ -201,40 +271,72 @@ func getAccessToken(ctx context.Context, client *http.Client, credsFile string) 
 	}
 	signedJWT := sigInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 
-	tokenURI := sa.TokenURI
-	if tokenURI == "" {
-		tokenURI = "https://oauth2.googleapis.com/token"
-	}
 	form := url.Values{
 		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		"assertion":  {signedJWT},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURI, strings.NewReader(form.Encode()))
+	tokCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tokCtx, http.MethodPost, tokenURI, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := client.Do(req)
+	// Token exchange carries a signed JWT assertion: refuse redirects to any
+	// host not allowed by validateTokenURI and disallow HTTPS->HTTP downgrades.
+	tokenClient := &http.Client{
+		Transport: client.Transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("token endpoint exceeded redirect limit")
+			}
+			if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("refusing insecure redirect downgrade on token endpoint")
+			}
+			return validateTokenURI(req.URL.String())
+		},
+	}
+
+	resp, err := tokenClient.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("token request returned status %d", resp.StatusCode)
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", fmt.Errorf("token request returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 	var res struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&res); err != nil {
 		return "", err
 	}
+	if res.AccessToken == "" {
+		return "", fmt.Errorf("token response missing access_token")
+	}
 
+	ttl := time.Duration(res.ExpiresIn-60) * time.Second
+	if ttl < 0 {
+		ttl = 0
+	}
+	nowStore := time.Now()
 	tokenCache.Lock()
-	tokenCache.token = res.AccessToken
-	tokenCache.expiresAt = time.Now().Add(time.Duration(res.ExpiresIn-60) * time.Second)
+	for k, v := range tokenCache.entries {
+		if !nowStore.Before(v.expiresAt) {
+			delete(tokenCache.entries, k)
+		}
+	}
+	if len(tokenCache.entries) >= 64 {
+		clear(tokenCache.entries)
+	}
+	tokenCache.entries[cacheKey] = cachedToken{
+		token:     res.AccessToken,
+		expiresAt: nowStore.Add(ttl),
+	}
 	tokenCache.Unlock()
 
 	return res.AccessToken, nil
@@ -256,13 +358,16 @@ func (pt *progressTracker) Write(p []byte) (int, error) {
 	if now.Sub(pt.lastLog) >= 500*time.Millisecond || (pt.totalBytes > 0 && pt.copiedBytes == pt.totalBytes) {
 		pt.lastLog = now
 		elapsed := now.Sub(pt.startTime).Seconds()
-		rate := float64(pt.copiedBytes) / elapsed
-		if elapsed <= 0 {
-			rate = 0
+		var rate int64
+		if elapsed >= 1e-6 {
+			r := float64(pt.copiedBytes) / elapsed
+			if r > 0 && r < 1e15 {
+				rate = int64(r)
+			}
 		}
 
 		copiedHuman := backup.HumanSize(pt.copiedBytes)
-		rateHuman := backup.HumanSize(int64(rate))
+		rateHuman := backup.HumanSize(rate)
 
 		if pt.totalBytes > 0 {
 			pct := float64(pt.copiedBytes) / float64(pt.totalBytes) * 100

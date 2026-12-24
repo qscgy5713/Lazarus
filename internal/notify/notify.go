@@ -8,12 +8,20 @@ package notify
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/smtp"
 	"net/url"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -63,13 +71,29 @@ type Notifier struct {
 	smtpSender   func(addr string, a smtp.Auth, from string, to []string, msg []byte) error
 }
 
-func New(url string, format Format, when When) *Notifier {
+func New(rawURL string, format Format, when When) *Notifier {
 	return &Notifier{
-		url:        url,
-		format:     format,
-		when:       when,
-		client:     &http.Client{Timeout: 10 * time.Second},
-		smtpSender: smtp.SendMail,
+		url:    rawURL,
+		format: format,
+		when:   when,
+		client: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if len(via) > 0 {
+					if strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+						return fmt.Errorf("refusing insecure redirect downgrade from https to %s", req.URL.Scheme)
+					}
+					if !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+						req.Header.Del("Authorization")
+						req.Header.Del("X-Lazarus-Key")
+					}
+				}
+				return nil
+			},
+		},
 	}
 }
 
@@ -119,11 +143,22 @@ func (n *Notifier) ShouldSend(results []verify.Result) bool {
 	return anyFailed(results) || len(fallbackResults(results)) > 0
 }
 
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "<redacted-url>"
+	}
+	return fmt.Sprintf("%s://%s/...", u.Scheme, u.Host)
+}
+
 // Send delivers the summary. A delivery failure is returned rather than
 // swallowed so the caller can surface it — a notifier that quietly stops
 // working recreates the exact blind spot this package exists to close.
 // Network glitches or 5xx server errors trigger up to 3 attempts with exponential backoff.
 func (n *Notifier) Send(ctx context.Context, results []verify.Result) error {
+	if n == nil {
+		return nil
+	}
 	if n.format == FormatEmail {
 		return n.sendEmail(ctx, results)
 	}
@@ -139,10 +174,14 @@ func (n *Notifier) Send(ctx context.Context, results []verify.Result) error {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.url, bytes.NewReader(payload))
 		if err != nil {
-			return fmt.Errorf("build webhook request: %w", err)
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				return fmt.Errorf("build webhook request for %s: %w", redactURL(n.url), ue.Err)
+			}
+			return fmt.Errorf("build webhook request for %s: invalid request URL", redactURL(n.url))
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if n.apiKey != "" {
+		if n.apiKey != "" && n.format != FormatPagerDuty {
 			req.Header.Set("Authorization", "Bearer "+n.apiKey)
 			req.Header.Set("X-Lazarus-Key", n.apiKey)
 		}
@@ -150,17 +189,30 @@ func (n *Notifier) Send(ctx context.Context, results []verify.Result) error {
 		resp, err := n.client.Do(req)
 		if err == nil {
 			status := resp.StatusCode
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if status < 300 {
 				return nil
 			}
-			lastErr = fmt.Errorf("webhook returned status %d", status)
+			bodySummary := strings.TrimSpace(string(errBody))
+			if bodySummary != "" {
+				lastErr = fmt.Errorf("webhook returned status %d: %s", status, bodySummary)
+			} else {
+				lastErr = fmt.Errorf("webhook returned status %d", status)
+			}
 			// Do not retry 4xx errors other than 429 Too Many Requests
 			if status >= 400 && status < 500 && status != http.StatusTooManyRequests {
 				return lastErr
 			}
 		} else {
-			lastErr = fmt.Errorf("send webhook: %w", err)
+			// Avoid leaking secret tokens embedded in webhook URLs (e.g. Telegram bot token).
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				lastErr = fmt.Errorf("send webhook to %s: %w", redactURL(n.url), ue.Err)
+			} else {
+				lastErr = fmt.Errorf("send webhook to %s: %w", redactURL(n.url), err)
+			}
 		}
 
 		if attempt < maxAttempts {
@@ -194,6 +246,7 @@ func (n *Notifier) buildPayload(results []verify.Result) ([]byte, error) {
 
 type pagerDutyPayload struct {
 	RoutingKey  string           `json:"routing_key"`
+	DedupKey    string           `json:"dedup_key,omitempty"`
 	EventAction string           `json:"event_action"`
 	Payload     pagerDutyDetails `json:"payload"`
 }
@@ -219,18 +272,23 @@ func (n *Notifier) buildPagerDuty(results []verify.Result) pagerDutyPayload {
 	severity := "critical"
 	summary := fmt.Sprintf("Lazarus backup drill: %d target(s) failed", failedCount)
 	if !hasFailure {
-		severity = "info"
-		summary = fmt.Sprintf("Lazarus backup drill: all %d target(s) passed", len(results))
 		if fb := len(fallbackResults(results)); fb > 0 {
 			severity = "warning"
 			summary = fmt.Sprintf("Lazarus backup drill: latest backup broken for %d target(s), restored from older fallback", fb)
+		} else {
+			action = "resolve"
+			severity = "info"
+			summary = fmt.Sprintf("Lazarus backup drill: all %d target(s) passed", len(results))
 		}
 	}
 
 	routingKey := n.apiKey
 	if routingKey == "" {
 		parts := strings.Split(strings.TrimRight(n.url, "/"), "/")
-		routingKey = parts[len(parts)-1]
+		last := parts[len(parts)-1]
+		if last != "enqueue" {
+			routingKey = last
+		}
 	}
 
 	host, _ := os.Hostname()
@@ -238,8 +296,17 @@ func (n *Notifier) buildPagerDuty(results []verify.Result) pagerDutyPayload {
 		host = "lazarus"
 	}
 
+	targetNames := make([]string, 0, len(results))
+	for _, r := range results {
+		targetNames = append(targetNames, r.Target)
+	}
+	sort.Strings(targetNames)
+	sum := sha256.Sum256([]byte(host + "\x00" + strings.Join(targetNames, "\x00")))
+	dedupKey := "lazarus-" + hex.EncodeToString(sum[:12])
+
 	return pagerDutyPayload{
 		RoutingKey:  routingKey,
+		DedupKey:    dedupKey,
 		EventAction: action,
 		Payload: pagerDutyDetails{
 			Summary:   summary,
@@ -280,6 +347,17 @@ type slackTextObj struct {
 	Text string `json:"text"`
 }
 
+func sanitizeCodeBlock(s string) string {
+	return strings.ReplaceAll(s, "```", "` ` `")
+}
+
+func escapeSlackMrkdwn(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	return s
+}
+
 func buildSlack(results []verify.Result, dashboardURL string) slackPayload {
 	summaryText := FormatMessage(results)
 	failed := anyFailed(results)
@@ -298,17 +376,17 @@ func buildSlack(results []verify.Result, dashboardURL string) slackPayload {
 		},
 		{
 			Type: "section",
-			Text: &slackTextObj{Type: "mrkdwn", Text: fmt.Sprintf("*Status Summary:*\n```\n%s\n```", truncate(summaryText))},
+			Text: &slackTextObj{Type: "mrkdwn", Text: fmt.Sprintf("*Status Summary:*\n```\n%s\n```", truncate(sanitizeCodeBlock(summaryText)))},
 		},
 	}
 
 	for _, r := range results {
-		if !r.Passed && r.LogsTail != "" {
+		if !r.Passed && r.LogsTail != "" && len(blocks) < 48 {
 			blocks = append(blocks, slackBlock{
 				Type: "section",
 				Text: &slackTextObj{
 					Type: "mrkdwn",
-					Text: fmt.Sprintf("*Container Logs Tail (%s):*\n```\n%s\n```", r.Target, truncate(r.LogsTail)),
+					Text: fmt.Sprintf("*Container Logs Tail (%s):*\n```\n%s\n```", escapeSlackMrkdwn(r.Target), truncate(sanitizeCodeBlock(r.LogsTail))),
 				},
 			})
 		}
@@ -371,13 +449,23 @@ type discordField struct {
 func buildDiscord(results []verify.Result) discordPayload {
 	summaryText := FormatMessage(results)
 	failed := anyFailed(results)
+	hasFallback := len(fallbackResults(results)) > 0
 
 	color := 0x2ecc71 // green
 	title := "✅ Lazarus: Restoration Drills Passed"
 	if failed {
 		color = 0xe74c3c // red
 		title = "🚨 Lazarus: Restoration Drill Failed"
+	} else if hasFallback {
+		color = 0xf59e0b // amber
+		title = "⚠️ Lazarus: Latest Backup Broken, Restored From Fallback"
 	}
+
+	desc := truncate(summaryText)
+	// Discord enforces a 6000-character total cap across an embed's title,
+	// description, and all field names/values (and at most 25 fields).
+	const maxDiscordEmbedChars = 5800
+	embedChars := utf8.RuneCountInString(title) + utf8.RuneCountInString(desc)
 
 	var fields []discordField
 	for _, r := range results {
@@ -385,25 +473,40 @@ func buildDiscord(results []verify.Result) discordPayload {
 		val := fmt.Sprintf("Restored in %s", r.RestoreDuration.Truncate(time.Millisecond))
 		if !r.Passed {
 			status = "🔴 FAIL"
-			val = fmt.Sprintf("Failed at [%s]: %s", r.Stage, r.Err)
+			val = fmt.Sprintf("Failed at [%s]: %v", r.Stage, r.Err)
+		} else if r.FallbackUsed {
+			status = "🟠 FALLBACK"
+			val = fmt.Sprintf("Restored from older backup (RPO %s)", r.FallbackRPO.Round(time.Second))
 		}
-		fields = append(fields, discordField{
-			Name:   fmt.Sprintf("%s %s", status, r.Target),
-			Value:  val,
+		field := discordField{
+			Name:   truncateLimit(fmt.Sprintf("%s %s", status, r.Target), 256),
+			Value:  truncateLimit(val, 1024),
 			Inline: false,
-		})
+		}
+		fieldChars := utf8.RuneCountInString(field.Name) + utf8.RuneCountInString(field.Value)
+		// Reserve one slot + 120 chars for the overflow summary field.
+		if len(fields) >= 24 || embedChars+fieldChars+120 > maxDiscordEmbedChars {
+			remaining := len(results) - len(fields)
+			fields = append(fields, discordField{
+				Name:  "Additional Targets",
+				Value: fmt.Sprintf("... and %d more target(s)", remaining),
+			})
+			break
+		}
+		fields = append(fields, field)
+		embedChars += fieldChars
 	}
 
 	embed := discordEmbed{
 		Title:       title,
-		Description: truncate(summaryText),
+		Description: desc,
 		Color:       color,
 		Fields:      fields,
 		Timestamp:   time.Now().UTC().Format(time.RFC3339),
 	}
 
 	return discordPayload{
-		Content: summaryText,
+		Content: truncate(summaryText),
 		Embeds:  []discordEmbed{embed},
 	}
 }
@@ -539,10 +642,13 @@ func (n *Notifier) buildTelegram(results []verify.Result) telegramPayload {
 	header := "<b>✅ Lazarus: All Restorations Passed</b>"
 	if failed {
 		header = "<b>🚨 Lazarus: Restoration Drill Failed</b>"
+	} else if len(fallbackResults(results)) > 0 {
+		header = "<b>⚠️ Lazarus: Latest Backup Broken, Restored From Fallback</b>"
 	}
-	summaryText := FormatMessage(results)
-	escapedSummary := htmlEscape(summaryText)
-	text := fmt.Sprintf("%s\n\n<pre>%s</pre>", header, truncate(escapedSummary))
+	// Escape and enforce Telegram's 4096-char limit on the escaped output so
+	// expanding &/< /> never overflows the limit or splits an HTML entity.
+	escapedSummary := htmlEscapeTruncate(FormatMessage(results), 3800)
+	text := fmt.Sprintf("%s\n\n<pre>%s</pre>", header, escapedSummary)
 
 	var chatID string
 	if u, err := url.Parse(n.url); err == nil {
@@ -589,13 +695,16 @@ func buildTeams(results []verify.Result, dashboardURL string) teamsPayload {
 	if failed {
 		themeColor = "e74c3c" // red
 		title = "🚨 Lazarus: Restoration Drill Failed"
+	} else if len(fallbackResults(results)) > 0 {
+		themeColor = "f59e0b" // amber
+		title = "⚠️ Lazarus: Latest Backup Broken, Restored From Fallback"
 	}
 	summaryText := FormatMessage(results)
 
 	sections := []teamsSection{
 		{
 			ActivityTitle: "Restoration Drill Summary",
-			Text:          fmt.Sprintf("```\n%s\n```", truncate(summaryText)),
+			Text:          fmt.Sprintf("```\n%s\n```", truncate(sanitizeCodeBlock(summaryText))),
 		},
 	}
 
@@ -603,7 +712,7 @@ func buildTeams(results []verify.Result, dashboardURL string) teamsPayload {
 		if !r.Passed && r.LogsTail != "" {
 			sections = append(sections, teamsSection{
 				ActivityTitle: fmt.Sprintf("Container Logs Tail: %s", r.Target),
-				Text:          fmt.Sprintf("```\n%s\n```", truncate(r.LogsTail)),
+				Text:          fmt.Sprintf("```\n%s\n```", truncate(sanitizeCodeBlock(r.LogsTail))),
 			})
 		}
 	}
@@ -637,6 +746,41 @@ func htmlEscape(s string) string {
 	s = strings.ReplaceAll(s, "<", "&lt;")
 	s = strings.ReplaceAll(s, ">", "&gt;")
 	return s
+}
+
+func htmlEscapeTruncate(s string, maxChars int) string {
+	escaped := htmlEscape(s)
+	if utf8.RuneCountInString(escaped) <= maxChars {
+		return escaped
+	}
+	suffixRunes := utf8.RuneCountInString(truncateSuffix)
+	budget := maxChars - suffixRunes
+	if budget < 0 {
+		budget = 0
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		var piece string
+		switch r {
+		case '&':
+			piece = "&amp;"
+		case '<':
+			piece = "&lt;"
+		case '>':
+			piece = "&gt;"
+		default:
+			piece = string(r)
+		}
+		pieceRunes := utf8.RuneCountInString(piece)
+		if count+pieceRunes > budget {
+			break
+		}
+		b.WriteString(piece)
+		count += pieceRunes
+	}
+	b.WriteString(truncateSuffix)
+	return b.String()
 }
 
 // FormatMessage builds the human-readable summary sent to chat webhooks.
@@ -716,19 +860,91 @@ func firstLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
+const truncateSuffix = "… (truncated)"
+
 func truncate(s string) string {
-	if len(s) <= maxMessageLen {
+	return truncateLimit(s, maxMessageLen)
+}
+
+func truncateLimit(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
 		return s
 	}
-
+	cut := maxBytes - len(truncateSuffix)
+	if cut < 0 {
+		cut = 0
+	}
 	// Back off to the nearest rune boundary so a multi-byte character
 	// (Chinese text, an emoji) straddling the cutoff isn't split in half —
 	// that would leave an invalid UTF-8 byte sequence in the JSON payload.
-	cut := maxMessageLen
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "… (truncated)"
+	return s[:cut] + truncateSuffix
+}
+
+func validateSMTPHeader(label, val string) error {
+	if strings.ContainsAny(val, "\r\n") {
+		return fmt.Errorf("smtp %s must not contain CR/LF characters", label)
+	}
+	return nil
+}
+
+func sendMailContext(ctx context.Context, addr, host string, auth smtp.Auth, from string, to []string, msg []byte) error {
+	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	defer stop()
+	defer conn.Close()
+
+	c, err := smtp.NewClient(conn, host)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	if ok, _ := c.Extension("STARTTLS"); ok {
+		if err := c.StartTLS(&tls.Config{ServerName: host}); err != nil {
+			return err
+		}
+	}
+	if auth != nil {
+		if ok, _ := c.Extension("AUTH"); ok {
+			if err := c.Auth(auth); err != nil {
+				return err
+			}
+		}
+	}
+	if err := c.Mail(from); err != nil {
+		return err
+	}
+	for _, rcpt := range to {
+		if err := c.Rcpt(rcpt); err != nil {
+			return err
+		}
+	}
+	wc, err := c.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := wc.Write(msg); err != nil {
+		_ = wc.Close()
+		return err
+	}
+	if err := wc.Close(); err != nil {
+		return err
+	}
+	return c.Quit()
 }
 
 func (n *Notifier) sendEmail(ctx context.Context, results []verify.Result) error {
@@ -746,7 +962,7 @@ func (n *Notifier) sendEmail(ctx context.Context, results []verify.Result) error
 	if port == 0 {
 		port = 587
 	}
-	addr := fmt.Sprintf("%s:%d", n.smtp.Host, port)
+	addr := net.JoinHostPort(n.smtp.Host, strconv.Itoa(port))
 
 	var auth smtp.Auth
 	if n.smtp.Username != "" && n.smtp.Password != "" {
@@ -758,11 +974,25 @@ func (n *Notifier) sendEmail(ctx context.Context, results []verify.Result) error
 	if failed {
 		failedCount := len(failedResults(results))
 		subject = fmt.Sprintf("[Lazarus] 🚨 %d/%d Database Restorations FAILED", failedCount, len(results))
+	} else if fb := len(fallbackResults(results)); fb > 0 {
+		subject = fmt.Sprintf("[Lazarus] ⚠️ %d Database(s) Restored via Older Fallback", fb)
 	}
 
 	from := n.smtp.From
 	if from == "" {
 		from = "lazarus@localhost"
+	}
+
+	if err := validateSMTPHeader("from", from); err != nil {
+		return err
+	}
+	for _, rcpt := range n.smtp.To {
+		if err := validateSMTPHeader("recipient", rcpt); err != nil {
+			return err
+		}
+	}
+	if err := validateSMTPHeader("subject", subject); err != nil {
+		return err
 	}
 
 	htmlBody := buildHTMLReport(results)
@@ -777,26 +1007,17 @@ func (n *Notifier) sendEmail(ctx context.Context, results []verify.Result) error
 	msg.WriteString("\r\n")
 	msg.WriteString(htmlBody)
 
-	sender := n.smtpSender
-	if sender == nil {
-		sender = smtp.SendMail
-	}
-
-	// Respect context timeout/cancellation
-	done := make(chan error, 1)
-	go func() {
-		done <- sender(addr, auth, from, n.smtp.To, msg.Bytes())
-	}()
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case err := <-done:
-		if err != nil {
+	if n.smtpSender != nil {
+		if err := n.smtpSender(addr, auth, from, n.smtp.To, msg.Bytes()); err != nil {
 			return fmt.Errorf("smtp send failed: %w", err)
 		}
 		return nil
 	}
+
+	if err := sendMailContext(ctx, addr, n.smtp.Host, auth, from, n.smtp.To, msg.Bytes()); err != nil {
+		return fmt.Errorf("smtp send failed: %w", err)
+	}
+	return nil
 }
 
 func buildHTMLReport(results []verify.Result) string {
@@ -804,12 +1025,16 @@ func buildHTMLReport(results []verify.Result) string {
 	total := len(results)
 	failedCount := len(failedResults(results))
 	passedCount := total - failedCount
+	fbCount := len(fallbackResults(results))
 
 	headerBg := "#10b981" // emerald green
 	headerText := "All Database Restorations Passed"
 	if failed {
 		headerBg = "#ef4444" // red
 		headerText = fmt.Sprintf("%d of %d Restorations Failed", failedCount, total)
+	} else if fbCount > 0 {
+		headerBg = "#d97706" // amber
+		headerText = fmt.Sprintf("%d Target(s) Recovered via Older Fallback", fbCount)
 	}
 
 	host, _ := os.Hostname()
@@ -849,6 +1074,11 @@ func buildHTMLReport(results []verify.Result) string {
 			badgeBg = "#fee2e2"
 			badgeColor = "#991b1b"
 			badgeText = "FAILED"
+		} else if r.FallbackUsed {
+			borderColor = "#fde68a"
+			badgeBg = "#fef3c7"
+			badgeColor = "#92400e"
+			badgeText = "FALLBACK"
 		}
 
 		fmt.Fprintf(&b, "<div style=\"border:1px solid %s;border-radius:6px;padding:16px;margin-bottom:16px;\">", borderColor)
@@ -872,8 +1102,15 @@ func buildHTMLReport(results []verify.Result) string {
 			fmt.Fprintf(&b, "<div>&bull; Backup: <code>%s</code> (%s, %s ago)</div>", htmlEscape(r.Backup.Path), backup.HumanSize(r.Backup.Size), r.Backup.Age(time.Now()).Round(time.Second).String())
 		}
 		fmt.Fprintf(&b, "<div>&bull; Restore Time: %s (Total: %s)</div>", r.RestoreDuration.Truncate(time.Millisecond), r.Duration.Truncate(time.Millisecond))
+		if r.Passed && r.FallbackUsed {
+			fmt.Fprintf(&b, "<div style=\"color:#92400e;margin-top:4px;\">&bull; Fallback: latest backup failed, restored older backup (RPO %s)</div>", htmlEscape(r.FallbackRPO.Round(time.Second).String()))
+		}
 		if !r.Passed {
-			fmt.Fprintf(&b, "<div style=\"color:#b91c1c;margin-top:4px;\">&bull; Stage: <strong>%s</strong> &mdash; %s</div>", htmlEscape(string(r.Stage)), htmlEscape(r.Err.Error()))
+			errMsg := "verification failed"
+			if r.Err != nil {
+				errMsg = r.Err.Error()
+			}
+			fmt.Fprintf(&b, "<div style=\"color:#b91c1c;margin-top:4px;\">&bull; Stage: <strong>%s</strong> &mdash; %s</div>", htmlEscape(string(r.Stage)), htmlEscape(errMsg))
 			if r.DebugHint != "" {
 				fmt.Fprintf(&b, "<div style=\"background:#fff1f2;padding:6px 10px;border-radius:4px;color:#9f1239;font-size:12px;margin-top:4px;\">💡 Hint: %s</div>", htmlEscape(r.DebugHint))
 			}
@@ -898,7 +1135,7 @@ func buildHTMLReport(results []verify.Result) string {
 
 	// Footer
 	b.WriteString("<div style=\"padding:16px 28px;background:#f8fafc;border-top:1px solid #f1f5f9;font-size:12px;color:#94a3b8;text-align:center;\">")
-	b.WriteString("Generated by <a href=\"https://github.com/chen-y/lazarus\" style=\"color:#64748b;text-decoration:none;font-weight:600;\">Lazarus</a> Backup Verification Runner")
+	b.WriteString("Generated by <a href=\"https://github.com/chen-yuju/Lazarus\" style=\"color:#64748b;text-decoration:none;font-weight:600;\">Lazarus</a> Backup Verification Runner")
 	b.WriteString("</div>")
 
 	b.WriteString("</div></body></html>")

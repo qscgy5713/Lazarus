@@ -29,8 +29,26 @@ type Downloader struct {
 
 // New creates a new Downloader.
 func New() *Downloader {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 30 * time.Second
 	return &Downloader{
-		client: &http.Client{},
+		client: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return fmt.Errorf("stopped after 10 redirects")
+				}
+				if len(via) > 0 {
+					if strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+						return fmt.Errorf("refusing insecure redirect downgrade from https to %s", req.URL.Scheme)
+					}
+					if !strings.EqualFold(req.URL.Scheme, via[0].URL.Scheme) || !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+						req.Header.Del("Authorization")
+					}
+				}
+				return nil
+			},
+		},
 	}
 }
 
@@ -57,16 +75,26 @@ func (d *Downloader) Download(ctx context.Context, cfg *config.AzureConfig, dest
 	if cfg.Container == "" {
 		return fmt.Errorf("azure container is required")
 	}
+	if cfg.Container == "." || cfg.Container == ".." || strings.Contains(cfg.Container, "..") || strings.ContainsAny(cfg.Container, "/\\ \t\r\n") {
+		return fmt.Errorf("invalid azure container name %q", cfg.Container)
+	}
 	if cfg.Blob == "" {
 		return fmt.Errorf("azure blob is required")
 	}
 
+	if !validAccountName(cfg.AccountName) {
+		return fmt.Errorf("invalid azure account_name %q", cfg.AccountName)
+	}
 	cleanBlob := strings.TrimPrefix(cfg.Blob, "/")
+	escapedBlob, err := escapeBlobPath(cleanBlob)
+	if err != nil {
+		return fmt.Errorf("invalid azure blob path: %w", err)
+	}
 	var reqURL string
 	if d.baseURL != "" {
-		reqURL = fmt.Sprintf("%s/%s/%s", d.baseURL, url.PathEscape(cfg.Container), escapeBlobPath(cleanBlob))
+		reqURL = fmt.Sprintf("%s/%s/%s", d.baseURL, url.PathEscape(cfg.Container), escapedBlob)
 	} else {
-		reqURL = fmt.Sprintf("https://%s.blob.core.windows.net/%s/%s", cfg.AccountName, url.PathEscape(cfg.Container), escapeBlobPath(cleanBlob))
+		reqURL = fmt.Sprintf("https://%s.blob.core.windows.net/%s/%s", cfg.AccountName, url.PathEscape(cfg.Container), escapedBlob)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
@@ -146,7 +174,6 @@ func (d *Downloader) Download(ctx context.Context, cfg *config.AzureConfig, dest
 		return fmt.Errorf("close temp file: %w", err)
 	}
 
-	_ = os.Chmod(tmpPath, 0644)
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		return fmt.Errorf("move completed download to dest %q: %w", destPath, err)
 	}
@@ -173,13 +200,16 @@ func (pt *progressTracker) Write(p []byte) (int, error) {
 	if now.Sub(pt.lastLog) >= 500*time.Millisecond || (pt.totalBytes > 0 && pt.copiedBytes == pt.totalBytes) {
 		pt.lastLog = now
 		elapsed := now.Sub(pt.startTime).Seconds()
-		rate := float64(pt.copiedBytes) / elapsed
-		if elapsed <= 0 {
-			rate = 0
+		var rate int64
+		if elapsed >= 1e-6 {
+			r := float64(pt.copiedBytes) / elapsed
+			if r > 0 && r < 1e15 {
+				rate = int64(r)
+			}
 		}
 
 		copiedHuman := backup.HumanSize(pt.copiedBytes)
-		rateHuman := backup.HumanSize(int64(rate))
+		rateHuman := backup.HumanSize(rate)
 
 		if pt.totalBytes > 0 {
 			pct := float64(pt.copiedBytes) / float64(pt.totalBytes) * 100
@@ -192,12 +222,28 @@ func (pt *progressTracker) Write(p []byte) (int, error) {
 	return n, nil
 }
 
+func validAccountName(name string) bool {
+	if len(name) == 0 || len(name) > 63 {
+		return false
+	}
+	for _, r := range name {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // escapeBlobPath escapes each segment of a virtual-directory blob name,
-// keeping the "/" separators literal as Azure expects.
-func escapeBlobPath(blob string) string {
+// keeping the "/" separators literal as Azure expects and rejecting ".."
+// path traversal segments.
+func escapeBlobPath(blob string) (string, error) {
 	parts := strings.Split(blob, "/")
 	for i, p := range parts {
+		if p == ".." {
+			return "", fmt.Errorf("blob path must not contain '..' segment")
+		}
 		parts[i] = url.PathEscape(p)
 	}
-	return strings.Join(parts, "/")
+	return strings.Join(parts, "/"), nil
 }

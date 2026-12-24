@@ -55,3 +55,19 @@ func TestNextImpossibleDate(t *testing.T) {
 		t.Errorf("Feb 30 should never match, got %s", got)
 	}
 }
+
+func TestParseSundayEndRangeAndStepOne(t *testing.T) {
+	for _, expr := range []string{"0 4 * * mon-sun", "0 4 * * fri-sun"} {
+		if _, err := Parse(expr); err != nil {
+			t.Errorf("Parse(%q) unexpected error: %v", expr, err)
+		}
+	}
+	s, err := Parse("5/1 * * * *")
+	if err != nil {
+		t.Fatalf("Parse(5/1) error: %v", err)
+	}
+	base := time.Date(2026, 10, 7, 10, 5, 0, 0, time.UTC)
+	if got := s.Next(base); got.Minute() != 6 {
+		t.Errorf("5/1 next minute after :05 = %d, want 6", got.Minute())
+	}
+}

@@ -6,6 +6,7 @@
 package decrypt
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -13,6 +14,29 @@ import (
 	"path/filepath"
 	"strings"
 )
+
+const maxDecryptOutputBytes = 64 * 1024
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	return c.buf.String()
+}
 
 // IsAgeEncrypted reports whether path has an .age extension.
 func IsAgeEncrypted(path string) bool {
@@ -43,28 +67,24 @@ func decryptAge(ctx context.Context, path, identity string) (string, func(), err
 	tmpPath := filepath.Join(tmpDir, "decrypted.bak")
 	args := []string{"--decrypt", "-o", tmpPath}
 
-	var idPath string
+	cmd := exec.CommandContext(ctx, "age")
 	if identity != "" {
-		idFile := filepath.Join(tmpDir, "identity.txt")
-		if err := os.WriteFile(idFile, []byte(identity), 0o600); err != nil {
-			cleanup()
-			return "", nil, fmt.Errorf("write age identity: %w", err)
-		}
-		args = append(args, "-i", idFile)
-		idPath = idFile
+		// Pass the private key via stdin (-i -) so it never touches disk.
+		args = append(args, "-i", "-")
+		cmd.Stdin = strings.NewReader(identity)
+	} else {
+		// Provide an empty stdin so age never blocks trying to prompt on /dev/tty.
+		cmd.Stdin = bytes.NewReader(nil)
 	}
+	args = append(args, "--", path)
+	cmd.Args = append([]string{"age"}, args...)
 
-	args = append(args, path)
-
-	cmd := exec.CommandContext(ctx, "age", args...)
-	out, err := cmd.CombinedOutput()
-	if idPath != "" {
-		_ = os.Remove(idPath)
-	}
-
-	if err != nil {
+	out := &cappedBuffer{max: maxDecryptOutputBytes}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	if err := cmd.Run(); err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("age decrypt failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return "", nil, fmt.Errorf("age decrypt failed: %w: %s", err, strings.TrimSpace(out.String()))
 	}
 
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
@@ -105,21 +125,24 @@ func decryptGPG(ctx context.Context, path, passphrase string) (string, func(), e
 		}
 		pw.Close()
 		extraFiles = []*os.File{pr}
-		args = append(args, "--passphrase-fd", "3")
+		args = append(args, "--pinentry-mode", "loopback", "--passphrase-fd", "3")
 	}
 
-	args = append(args, "--decrypt", path)
+	args = append(args, "--decrypt", "--", path)
 
 	cmd := exec.CommandContext(ctx, "gpg", args...)
 	cmd.ExtraFiles = extraFiles
 
-	out, err := cmd.CombinedOutput()
+	out := &cappedBuffer{max: maxDecryptOutputBytes}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	err = cmd.Run()
 	for _, f := range extraFiles {
 		f.Close()
 	}
 	if err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("gpg decrypt failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return "", nil, fmt.Errorf("gpg decrypt failed: %w: %s", err, strings.TrimSpace(out.String()))
 	}
 
 	// gpg's --output re-creates the file rather than writing into the one

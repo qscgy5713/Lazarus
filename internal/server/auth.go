@@ -36,7 +36,8 @@ const (
 	// csrfHeader must accompany cookie-authenticated state-changing requests.
 	// A custom header can't be set cross-site without a CORS preflight, which
 	// this server never grants.
-	csrfHeader = "X-Lazarus-CSRF"
+	csrfHeader  = "X-Lazarus-CSRF"
+	maxSessions = 10000
 )
 
 // LoadUsers reads a YAML (or JSON, a YAML subset) file of the form:
@@ -246,6 +247,19 @@ func (ss *sessionStore) create(p Principal) (string, error) {
 	for k, e := range ss.sessions {
 		if now.After(e.expires) {
 			delete(ss.sessions, k)
+		}
+	}
+	if len(ss.sessions) >= maxSessions {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range ss.sessions {
+			if oldestKey == "" || e.expires.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = e.expires
+			}
+		}
+		if oldestKey != "" {
+			delete(ss.sessions, oldestKey)
 		}
 	}
 	ss.sessions[id] = sessionEntry{principal: p, expires: now.Add(ss.ttl)}
