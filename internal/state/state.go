@@ -19,6 +19,25 @@ type TargetState struct {
 	LastSizeBytes   int64            `json:"last_size_bytes"`
 	UpdatedAt       time.Time        `json:"updated_at"`
 	SchemaRowCounts map[string]int64 `json:"schema_row_counts,omitempty"`
+
+	// LastRun is the outcome of the most recent run, passed or not. The fields
+	// above only move on success, so on their own they can't tell an auditor
+	// that the target has been failing since. Nil in files from older versions.
+	LastRun *RunRecord `json:"last_run,omitempty"`
+}
+
+// RunRecord is what `lazarus export` needs to report on a finished run.
+type RunRecord struct {
+	At              time.Time `json:"at"`
+	Passed          bool      `json:"passed"`
+	Stage           string    `json:"stage"`
+	Error           string    `json:"error,omitempty"`
+	BackupPath      string    `json:"backup_path,omitempty"`
+	BackupSize      int64     `json:"backup_size,omitempty"`
+	BackupModTime   time.Time `json:"backup_mod_time,omitzero"`
+	DurationMs      int64     `json:"duration_ms"`
+	RestoreMs       int64     `json:"restore_ms,omitempty"`
+	FallbackMessage string    `json:"fallback_message,omitempty"`
 }
 
 // State is the full on-disk record, keyed by target name. Verifying targets
@@ -118,6 +137,18 @@ func (s *State) Get(target string) (TargetState, bool) {
 		ts.SchemaRowCounts = maps.Clone(ts.SchemaRowCounts)
 	}
 	return ts, ok
+}
+
+// SetLastRun records the outcome of a run without touching the baselines.
+func (s *State) SetLastRun(target string, run RunRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Targets == nil {
+		s.Targets = map[string]TargetState{}
+	}
+	ts := s.Targets[target]
+	ts.LastRun = &run
+	s.Targets[target] = ts
 }
 
 // Set records target's latest known-good state.

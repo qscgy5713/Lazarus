@@ -13,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"lazarus/internal/owned"
 )
 
 const maxDecryptOutputBytes = 64 * 1024
@@ -58,7 +60,7 @@ func DecryptWithOptions(ctx context.Context, path, passphrase, ageIdentity strin
 }
 
 func decryptAge(ctx context.Context, path, identity string) (string, func(), error) {
-	tmpDir, err := os.MkdirTemp("", "lazarus-decrypt-age-*")
+	tmpDir, err := owned.MkdirTemp("decrypt-age")
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp age decrypt dir: %w", err)
 	}
@@ -98,7 +100,7 @@ func decryptAge(ctx context.Context, path, identity string) (string, func(), err
 func decryptGPG(ctx context.Context, path, passphrase string) (string, func(), error) {
 	// Create a private 0700 directory so decrypted data is never exposed
 	// to other local users, even during gpg execution before chmod.
-	tmpDir, err := os.MkdirTemp("", "lazarus-decrypt-*")
+	tmpDir, err := owned.MkdirTemp("decrypt")
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp decrypt dir: %w", err)
 	}

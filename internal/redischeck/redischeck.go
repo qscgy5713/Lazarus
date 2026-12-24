@@ -11,6 +11,7 @@ import (
 
 	"lazarus/internal/backup"
 	"lazarus/internal/decrypt"
+	"lazarus/internal/owned"
 )
 
 var redisRDBHeader = []byte("REDIS")
@@ -23,7 +24,7 @@ func Prepare(ctx context.Context, file *backup.File, gpgPassphrase string) (stri
 
 // PrepareWithOptions extracts and decrypts an RDB backup using GPG or Age identity.
 func PrepareWithOptions(ctx context.Context, file *backup.File, gpgPassphrase, ageIdentity string) (string, func(), error) {
-	tmpDir, err := os.MkdirTemp("", "lazarus-redis-*")
+	tmpDir, err := owned.MkdirTemp("redis")
 	if err != nil {
 		return "", nil, fmt.Errorf("create redis temp dir: %w", err)
 	}

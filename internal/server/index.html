@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Lazarus — Continuous Disaster Recovery &amp; Restore Drills</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/assets/app.css">
   <style>
     @media print {
       body * { visibility: hidden; }
@@ -168,6 +168,7 @@
         </div>
         <div class="mt-3 flex items-baseline justify-between">
           <span id="statFailed" class="text-3xl font-extrabold text-rose-400">0</span>
+          <span id="statDegraded" class="text-xs text-amber-400"></span>
           <span class="text-xs text-rose-500/80">Action required</span>
         </div>
       </div>
@@ -707,6 +708,7 @@
       const total = targets.length;
       let healthy = 0;
       let failed = 0;
+      let degraded = 0;
       let overdue = 0;
       let muted = 0;
       let slaPassed = 0;
@@ -720,6 +722,7 @@
         if (t.muted || st === 'muted') muted++;
         else if (st === 'healthy' || st === 'verified') healthy++;
         else if (st === 'failed') failed++;
+        else if (st === 'degraded') degraded++;
         else if (st === 'overdue') overdue++;
 
         if (t.sla_passed) slaPassed++;
@@ -745,6 +748,7 @@
         total_targets: total,
         healthy: healthy,
         failed: failed,
+        degraded: degraded,
         overdue: overdue,
         muted: muted,
         sla_percentage: sla,
@@ -787,6 +791,7 @@
       }
       document.getElementById('statHealthy').innerText = s.healthy || 0;
       document.getElementById('statFailed').innerText = s.failed || 0;
+      document.getElementById('statDegraded').innerText = s.degraded ? `+ ${s.degraded} via fallback` : '';
       document.getElementById('statOverdue').innerText = s.overdue || 0;
       document.getElementById('statMuted').innerText = s.muted || 0;
       if (s.sla_percentage !== undefined) {
@@ -895,6 +900,10 @@
           badgeColor = 'bg-rose-500/10 text-rose-400 border-rose-500/20';
           statusLabel = 'FAILED';
           statusIcon = '🔴';
+        } else if (t.status === 'degraded') {
+          badgeColor = 'bg-amber-500/10 text-amber-400 border-amber-500/20';
+          statusLabel = 'FALLBACK';
+          statusIcon = '⚠️';
         } else if (t.status === 'overdue') {
           badgeColor = 'bg-amber-500/10 text-amber-400 border-amber-500/20';
           statusLabel = 'OVERDUE';
@@ -990,6 +999,7 @@
             '</div>' +
           '</div>' +
           sparklineHtml +
+          (t.fallback_used ? '<div class="p-2.5 bg-amber-950/50 border border-amber-500/30 rounded text-amber-300 text-xs font-mono">' + escapeHtml(t.fallback_message || 'Latest backup is broken; an older one was restored.') + '</div>' : '') +
           (t.last_error ? '<div class="p-2.5 bg-rose-950/40 border border-rose-900/50 rounded text-rose-300 text-xs font-mono">' + escapeHtml(t.last_error) + '</div>' : '') +
           (t.last_checks && t.last_checks.length > 0 ? (
             '<div class="space-y-1">' +
@@ -1189,6 +1199,9 @@
           if (t.status === 'healthy') {
             statusClass = 'bg-emerald-950 text-emerald-400';
             label = 'VERIFIED';
+          } else if (t.status === 'degraded') {
+            statusClass = 'bg-amber-950/50 text-amber-400';
+            label = 'FALLBACK';
           } else if (t.status === 'muted') {
             statusClass = 'bg-slate-800 text-slate-400 border border-slate-700';
             label = 'MUTED';
@@ -1225,8 +1238,8 @@
       } else {
         const sorted = [...history].sort((a, b) => new Date(b.drilled_at) - new Date(a.drilled_at));
         list.innerHTML = sorted.map(h => {
-          const statusBg = h.passed ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border-rose-500/20';
-          const statusIcon = h.passed ? '✓ PASS' : '✗ FAIL';
+          const statusBg = h.fallback_used ? 'bg-amber-500/10 text-amber-400 border-amber-500/20' : h.passed ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border-rose-500/20';
+          const statusIcon = h.fallback_used ? '⚠ FALLBACK' : h.passed ? '✓ PASS' : '✗ FAIL';
           const timeStr = h.drilled_at ? new Date(h.drilled_at).toLocaleString() : 'N/A';
           const restoreSec = h.restore_ms ? (h.restore_ms / 1000).toFixed(2) + 's' : 'N/A';
           const totalSec = h.total_duration_ms ? (h.total_duration_ms / 1000).toFixed(2) + 's' : 'N/A';

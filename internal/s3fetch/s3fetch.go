@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"lazarus/internal/backup"
 	"lazarus/internal/config"
 )
 
@@ -153,6 +154,9 @@ func (d *Downloader) Download(ctx context.Context, cfg *config.S3Config, destPat
 		return fmt.Errorf("close temp backup file: %w", err)
 	}
 
+	if err := backup.SetModTime(tmpPath, resp.Header.Get("Last-Modified")); err != nil {
+		return err
+	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		return fmt.Errorf("finalize backup file: %w", err)
 	}

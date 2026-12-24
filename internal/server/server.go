@@ -114,16 +114,26 @@ func New(cfg Config) *Server {
 	return s
 }
 
+// contentSecurityPolicy keeps the dashboard self-contained. Inline scripts are
+// allowed because index.html uses inline event handlers.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
 		s.mux.ServeHTTP(w, r)
 	})
 }
 
+// ListenAndServe refuses to start when existing state could not be read, so an
+// operator notices before new reports are accepted and lost.
 func (s *Server) ListenAndServe() error {
+	if err := s.store.LoadError(); err != nil {
+		return err
+	}
 	s.httpSrvMu.Lock()
 	s.httpSrv = &http.Server{
 		Addr:              s.cfg.Addr,
@@ -155,6 +165,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 
+	// Last, once no request can add anything more.
+	defer s.store.FlushIfDirty()
+
 	s.streamStopOnce.Do(func() { close(s.streamStop) })
 
 	s.httpSrvMu.Lock()
@@ -172,6 +185,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 	s.mux.HandleFunc("GET /", s.handleDashboard)
+	s.mux.HandleFunc("GET /assets/app.css", s.handleAppCSS)
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.handleAuthMe)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleAuthLogin)
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
@@ -226,6 +240,12 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(indexHTML))
+}
+
+func (s *Server) handleAppCSS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write([]byte(appCSS))
 }
 
 func (s *Server) handlePostReport(w http.ResponseWriter, r *http.Request) {
@@ -394,6 +414,7 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 		"ChecksFailed",
 		"Error",
 		"ReportedBy",
+		"FallbackUsed",
 	})
 
 	for _, h := range history {
@@ -426,6 +447,7 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 			strconv.Itoa(h.ChecksFailed),
 			sanitizeCSVField(h.Error),
 			sanitizeCSVField(h.ReportedBy),
+			strconv.FormatBool(h.FallbackUsed),
 		})
 	}
 }
@@ -462,6 +484,8 @@ func (s *Server) handleExportPDF(w http.ResponseWriter, r *http.Request) {
 			verdict = "OVERDUE"
 		} else if !t.LastPassed {
 			verdict = "FAIL"
+		} else if t.Status == StatusDegraded {
+			verdict = "FALLBACK"
 		} else if !t.SLAPassed {
 			verdict = "SLA MISS"
 		}
@@ -714,7 +738,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		p, ok = s.principalForKey(body.Token)
 		if !ok {
 			s.limiter.fail(ip)
-			s.store.RecordAudit(Principal{Name: "unknown", Role: RoleAnonymous}, "login_failed", "", ip, "")
+			s.store.RecordAudit(Principal{Name: "unknown", Role: RoleAnonymous}, auditLoginFailed, "", ip, "")
 			http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
 			return
 		}
@@ -922,6 +946,7 @@ func (s *Server) leaseReaper() {
 		case <-s.alertStop:
 			return
 		case <-ticker.C:
+			s.store.FlushIfDirty()
 			for _, name := range s.store.RequeueExpiredClaims(s.cfg.LeaseTimeout) {
 				s.Broadcast("drill_requeued", map[string]string{"target": name})
 			}

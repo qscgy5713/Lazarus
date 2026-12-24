@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"lazarus/internal/config"
 )
@@ -146,5 +147,27 @@ func TestBuildURL_DottedBucket(t *testing.T) {
 	}
 	if host != "s3.eu-west-1.amazonaws.com" {
 		t.Errorf("host = %q, want s3.eu-west-1.amazonaws.com", host)
+	}
+}
+
+// Without this, max_age judges a months-old object by its download time.
+func TestDownloadKeepsObjectModTime(t *testing.T) {
+	want := time.Date(2024, 3, 1, 12, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Last-Modified", want.Format(http.TimeFormat))
+		_, _ = io.WriteString(w, "data")
+	}))
+	defer server.Close()
+	dest := filepath.Join(t.TempDir(), "d.sql")
+	cfg := &config.S3Config{Bucket: "b", Key: "k", Endpoint: server.URL, Region: "us-east-1", AccessKeyID: "a", SecretAccessKey: "s"}
+	if err := New().Download(context.Background(), cfg, dest); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(want) {
+		t.Errorf("mtime = %s, want %s", info.ModTime(), want)
 	}
 }

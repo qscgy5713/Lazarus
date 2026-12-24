@@ -71,3 +71,42 @@ func TestParseSundayEndRangeAndStepOne(t *testing.T) {
 		t.Errorf("5/1 next minute after :05 = %d, want 6", got.Minute())
 	}
 }
+
+// Hours (or midnights) skipped by daylight saving used to trap Next in an
+// endless loop, silently stopping the daemon.
+func TestNextCrossesDaylightSaving(t *testing.T) {
+	for _, zone := range []string{"America/New_York", "America/Santiago", "America/Havana", "Europe/Berlin", "Australia/Lord_Howe", "Asia/Taipei"} {
+		loc, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Skipf("no tzdata: %v", err)
+		}
+		for expr, minRuns := range map[string]int{"0 4 * * *": 365, "30 2 * * *": 364, "0 0 * * *": 364, "0 12 * * 1": 52, "0 6 1 * *": 11} {
+			s, err := Parse(expr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan int, 1)
+			go func() {
+				runs := 0
+				cur := time.Date(2025, 12, 31, 23, 59, 0, 0, loc)
+				for {
+					next := s.Next(cur)
+					if !next.After(cur) || next.Year() > 2026 {
+						break
+					}
+					cur = next
+					runs++
+				}
+				done <- runs
+			}()
+			select {
+			case runs := <-done:
+				if runs < minRuns || runs > 367 {
+					t.Errorf("%s %q: %d runs in 2026, want at least %d", zone, expr, runs, minRuns)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s %q: Next never returned", zone, expr)
+			}
+		}
+	}
+}

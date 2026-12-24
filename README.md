@@ -231,7 +231,7 @@ targets:
 - `expect_equal`：剛好等於多少
 - `expect_pattern`：**正向正則表達式斷言**，文字結果必須匹配正則模式（例如版本格式驗證 `^v?\d+\.\d+\.\d+`）
 - `expect_not_pattern`：**資料脫敏防洩漏斷言**，結果**絕對不可匹配**正則模式（例如檢查測試/匯出備份中的個資欄位是否確實已遮罩，若洩漏未脫敏 Email `[a-zA-Z0-9._%+-]+@gmail\.com` 則判定演練失敗）
-- `max_rpo`（或 `max_lag`）：**RPO 資料復原點延遲檢驗**，查詢回傳資料庫內最新時間戳（支援 ISO8601、RFC3339、SQL Datetime、Unix Timestamp），若與目前時間落後差距（Data Lag）超過此設定值（例如 `1h`、`24h`）則判定違反 RPO SLA。
+- `max_rpo`（或 `max_lag`）：**RPO 資料復原點延遲檢驗**，查詢回傳資料庫內最新時間戳（支援 ISO8601、RFC3339、SQL Datetime、Unix Timestamp），若與目前時間落後差距（Data Lag）超過此設定值（例如 `1h`、`24h`）則判定違反 RPO SLA。沒有時區資訊的值（例如 MySQL `DATETIME`）預設當成 UTC；資料庫存的是當地時間時，請在 target（或個別 check）設定 `timezone: Asia/Taipei`，否則延遲會少算或多算幾個小時。
 
 ```yaml
 checks:
@@ -249,6 +249,7 @@ checks:
   - name: latest transaction conforms to RPO
     sql: SELECT max(created_at) FROM transactions
     max_rpo: 1h   # 若資料落後超過 1 小時即判定 RPO 違約
+    timezone: Asia/Taipei   # created_at 存當地時間時才需要；也可以設在 target 層級
 ```
 
 ### 還原時間上限（RTO）
@@ -472,6 +473,8 @@ targets:
 
 若任何一個增量補丁在回放過程中失敗，演練立即標記為 `[restore]` 階段中斷並發出警報，報告中完整記錄 `Incremental Patches Applied` 清單。
 
+修改時間早於 Base 備份的補丁會略過（內容已包含在 Base 裡），並列在報告的 skipped 清單；修改時間相同時依檔名排序。Base 若由 `fetch_command`、`s3`、`gcs` 或 `azure` 取得，檔案時間是上傳或下載時間，因此不做這項過濾，請自行確保 glob 只比對到需要的補丁。
+
 ### 沙盒真實資源開銷分析 (RAM Peak & Disk Footprint)
 
 資料庫備份還原是高壓的 I/O 與記憶體密集型任務。Lazarus 在沙盒還原演練期間透過 cgroup 及容器環境實時採樣：
@@ -548,6 +551,10 @@ FAIL  empty-shell-backup [checks] check "users have rows" failed: got 0, want at
 
 通知送不出去不會改變驗證的結果（exit code 仍然反映備份本身的狀態），但會在 stderr 明確警告，不會被靜默吞掉。
 
+PagerDuty 會為每個 target 各送一個事件，同一個 target 的事件共用固定的 dedup key。要讓恢復正常後自動解除 incident，請設 `when: always`；`on_failure` 只會送出觸發事件。
+
+---
+
 ## 目標標籤分組與多環境管理（Tags & Multi-Environment Grouping）
 
 在跨多雲（AWS、GCP、地端機房）或多環境（Production、Staging、Analytics）架構中，可在各目標設定 `tags` 屬性：
@@ -595,6 +602,7 @@ targets:
 
 - `schedule` 與 `interval` 同時設定時以 `schedule` 為準（`--check-config` 會標示 interval 被忽略）。
 - `--interval` 只覆蓋「沒有 `schedule`」的目標，不會蓋掉明確的 cron 排程。
+- 日光節約時間切換當天，落在被跳過那一小時內的排程（例如紐約的 `30 2 * * *`）當天不會執行；落在重複那一小時內的排程會執行兩次。
 
 守護進程特性：
 - **即時初次演練**：以 `interval` 或預設間隔排程的目標在啟動時立即演練一次；以 `schedule` 排程的目標等到第一個符合的時間點才執行。
@@ -674,7 +682,9 @@ Lazarus Control Plane 後端提供 `GET /api/v1/stream` 原生 Server-Sent Event
 ### 6. 孤兒沙盒自動資源回收器 (Orphan Container Reaper)
 
 在主機非預期重開機或遭 `kill -9` 強制中斷時，Lazarus 容器標註有 `lazarus.sandbox=true` 與時間戳記：
-- 每次演練開始前自動在背景收割超過 2 小時的懸空孤兒容器與 SQLite 暫存檔，徹底杜絕磁碟洩漏。
+- 每次演練開始前自動收割擁有者行程已結束、且超過 2 小時的孤兒容器與暫存目錄（SQLite、Redis、解密、chaos 複本）。
+- 擁有者仍在執行，或無法確認（來自其他主機或容器）時，超過 24 小時才回收，避免誤刪進行中的長時間還原。
+- `--keep-on-failure` 保留的現場會改名為 `lazarus-kept-*`，永遠不會被自動回收，用完請自行 `docker rm -f -v <名稱>`。
 
 ### 7. 離線備份診斷與快速探測 (`lazarus inspect`)
 
@@ -719,6 +729,8 @@ checks:
 
 真正的災難復原演練不僅要驗證「備份完好時能跑通」，更要驗證「當主要備份檔損壞、被勒索軟體局部加密或網路傳輸損毀時，系統的 Fallback 回退救援機制與告警自癒是否真的能成功自救」：
 - 在演練沙盒還原前，自動在暫存副本上故意注入 Byte Corruption（翻轉字節），絕不更動原始備份檔案。
+- 未壓縮的 SQL 備份會改在檔案中段注入損壞，避免只打到開頭的註解。
+- 損壞的複本若通過還原與所有 checks，演練判定**失敗**（`[chaos]` 階段）：代表真實的損壞也不會被發現，應補強 checks。
 - 驗證還原失敗是否被準確攔截，並驗證 Fallback 是否自動成功切換至前一份歷史備份救回資料。
 - 演練報告中會自動標記 `🧪 Chaos Resilience Verified: PASS (RPO: X hours)`。
 
@@ -731,6 +743,7 @@ checks:
 
 面對 SOC 2、ISO 27001、HIPAA 或內部資訊安全稽核時，一鍵匯出排版現代、深色/淺色自適應、可離線開啟且支援 `@media print` 轉存 PDF 的正式 DR 審計報告：
 - 涵蓋所有 Target 的備份指紋、還原耗時、各項 SQL 斷言、結構漂移比對與 RPO 分析。
+- `lazarus export` 依 `state_file` 中**最近一次**演練的結果產出，不論成功或失敗，並附上演練時間。舊版狀態檔沒有這項紀錄，升級後需先重跑一次演練。
 
 ```bash
 # 執行演練時同步產生正式 HTML 審計報告
@@ -742,7 +755,7 @@ checks:
 
 ### 12. 多目標並行即時動態終端介面 (Live Terminal Multi-Target Progress: `--live`)
 
-在平行驗證多個目標時（如 `--parallel 4`），終端機會以 ANSI 原生動態狀態列即時呈現各資料庫的當前階段：
+在平行驗證多個目標時（設定檔 `parallelism: 4`），終端機會以 ANSI 原生動態狀態列即時呈現各資料庫的當前階段：
 `[fetch]` ➔ `[sandbox]` ➔ `[restore]` ➔ `[schema]` ➔ `[checks]` ➔ `[done]`：
 - 清楚展示當前各目標耗時與進度百分比；非 TTY 或 `--json`/`--quiet` 時自動安全降級為一般日誌。
 
@@ -828,6 +841,8 @@ cp lazarus.example.yml lazarus.yml   # 改成你的備份路徑
 docker compose run --rm lazarus
 ```
 
+驗證 Redis RDB 備份時，sandbox 會掛載 runner 的暫存檔，而路徑是由主機的 Docker daemon 解析，所以 runner 與主機的 `/tmp` 必須相同；`docker-compose.yml` 已掛載 `/tmp:/tmp`，自行用 `docker run` 時請加上 `-v /tmp:/tmp`。
+
 Compose 本身不會幫你排程，`docker compose run --rm lazarus` 是跑完即結束——真正的定期執行可以交給主機的 cron、systemd timer，或透過下方介紹的 GitHub Actions 執行。
 
 `state_file` 建議指到掛載的 volume 路徑（例如 `/var/lib/lazarus/lazarus-state.json`），不然每次 `--rm` 都會把 size-drift 的基準值一起丟掉。
@@ -839,8 +854,8 @@ gpg --export-secret-keys your-key-id > lazarus-key.asc
 
 # 一次性匯入，之後就不用再做
 docker compose run --rm --entrypoint sh \
-  -v "$(pwd)/lazarus-key.asc:/tmp/key.asc:ro" \
-  lazarus -c "gpg --batch --import /tmp/key.asc"
+  -v "$(pwd)/lazarus-key.asc:/key.asc:ro" \
+  lazarus -c "gpg --batch --import /key.asc"
 ```
 
 然後把 `docker-compose.yml` 裡註解掉的 `lazarus-gnupg` volume 取消註解（設定跟掛載都要），之後 `docker compose run --rm lazarus` 就會用這個持久化的金鑰圈解密。
@@ -878,11 +893,12 @@ docker compose run --rm --entrypoint sh \
 - **企業合規審計原生 PDF 證書匯出 (`/api/v1/export/certificate.pdf`)**：純 Go 原生產出符合 PDF 1.4 標準的正式災難復原演練證書，具備動態 SHA-256 防篡改數位簽章與完整演練軌跡。SLA 達標率嚴格檢驗目標是否健康且還原耗時在 `sla_rto` 承諾之內（維護中的 Muted 目標自動排除於分母），符合 SOC 2、ISO 27001 與 HIPAA 合規審計要求。
 - **容器失敗日誌回溯 (Container Stderr Tail)**：演練失敗時自動提取容器末 50 行 Stderr 日誌，直接呈現於 Web UI 終端機抽屜與 Slack/Teams 告警訊息中，無需手動 SSH 進主機即可一眼掌握崩潰原因。
 - **Dead Man's Snitch（逾期靜默失效偵測）**：傳統監控只在腳本報錯時發出警報，但如果 crontab 被誤刪、伺服器離線或備份腳本死當，監控系統根本收不到任何通知。Control Plane 在目標超過預期時間（預設 26 小時）未收到還原報告時，自動標記為 `OVERDUE` 並亮起警報（處於維護靜音中的目標除外）。
+- **Fallback 降級狀態 (`FALLBACK`)**：最新備份已損壞、只靠較舊備份才通過的目標會標記為 `degraded`，不計入 SLA 達標，PDF 證書與 CSV 也會註明（`--chaos` 演練刻意造成的 fallback 除外）。
 - **合規稽核證明一鍵產生 (Audit Proof)**：內建合規報告匯出功能，將歷史還原紀錄整合成具時間戳記與資料筆數校驗的災難復原演練報告，直接提供給 SOC 2 Type II、ISO 27001 或金融監管稽核人員。
 - **企業級 RBAC 角色與 Token 鑑權 (Role-Based Access Control)**：劃分 `admin`（具備觸發演練、靜音警報、註冊邊緣節點完整操作權限）與 `viewer`（唯讀檢視看板、下載審計報告與合規證書）。支援 `--admin-key` 與 `--viewer-key`，未配置時預設向下相容開放。Web 控制台頂部提供「🔑 Admin/Viewer」Token 彈窗，輸入 Key 即時解鎖管理權限，非 Admin 操作自動攔截防止誤觸。
 - **分散式 Worker 邊緣節點調度與拓撲面板 (Distributed Worker Registry & Dispatch)**：支援跨多機房、多 VPC 的 Lazarus Runner 以 Worker 模式常駐運行（`lazarus --worker --control-plane=http://...`）。Worker 自動向 Control Plane 註冊主機名稱、版本與支援標籤，每 10 秒發送心跳維持在線狀態；Control Plane 動態派發待演練任務給對應標籤之 Runner。Web 控制台頂部「👷 Workers」面板即時展示邊緣節點在線/忙碌狀態與運行任務。
 - **Prometheus / OpenTelemetry SRE 指標暴露 (`/metrics`) 與開箱即用 Grafana 儀表板**：原生暴露標準 Prometheus Exporter 端點，涵蓋企業級 SRE 指標：
-  - `lazarus_target_status`：目標健康狀態（1=健康, 0=失敗, 2=逾期, 3=維護靜音）
+  - `lazarus_target_status`：目標健康狀態（1=健康, 0=失敗, 2=逾期, 3=維護靜音, 4=靠 fallback 通過）
   - `lazarus_target_restore_duration_seconds`：各目標實際還原耗時
   - `lazarus_target_duration_seconds`：包含容器初始化與健康校驗之總演練時長
   - `lazarus_sandbox_peak_memory_bytes`：沙盒容器還原過程的 RAM 最高峰值開銷
@@ -949,7 +965,8 @@ go build -o lazarus-server ./cmd/server
 安全機制：
 - **Web 登入改用 session cookie**：`POST /api/v1/auth/login` 換取 HttpOnly、SameSite=Strict 的 session（12 小時），金鑰不再存放在瀏覽器 localStorage 或出現在網址上；以 cookie 驗證的寫入請求必須帶 `X-Lazarus-CSRF` header。`?api_key=` 查詢參數仍保留給既有腳本相容使用。
 - **暴力破解防護**：同一 IP 在 1 分鐘內驗證失敗 10 次會被封鎖 1 分鐘（回 429）。只計算 TCP 對端位址，不信任 `X-Forwarded-For`；放在反向代理後方時請由代理層做限流。
-- **操作紀錄**：登入、登入失敗、觸發、靜音/解除靜音、新 Worker 註冊、租約重派都會記錄到 `GET /api/v1/audit` 與 `GET /api/v1/export/audit.csv`，Web 控制台的「🧾 Audit Log」可直接檢視。
+- **狀態檔保護**：啟動時若狀態檔存在卻無法讀取，伺服器會拒絕啟動，不會以空白資料覆蓋既有歷史。
+- **操作紀錄**：登入、登入失敗、觸發、靜音/解除靜音、新 Worker 註冊、租約重派都會記錄到 `GET /api/v1/audit` 與 `GET /api/v1/export/audit.csv`，Web 控制台的「🧾 Audit Log」可直接檢視。登入失敗最多保留 1000 筆，不會擠掉其他操作紀錄。
 
 ### 分散式 Worker 邊緣節點模式啟動 (Worker Mode)
 

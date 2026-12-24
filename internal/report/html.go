@@ -341,6 +341,11 @@ func HTML(w io.Writer, results []verify.Result, reportTitle string) error {
 			)
 		}
 
+		if !r.VerifiedAt.IsZero() {
+			fmt.Fprintf(w, `        <p style="font-size: 12px; color: #94a3b8; margin-bottom: 8px;">Last drill: %s</p>
+`, r.VerifiedAt.UTC().Format(time.RFC3339))
+		}
+
 		if r.FallbackUsed {
 			fmt.Fprintf(w, `        <div class="alert-box alert-info">
           <strong>🔄 Fallback Disaster Recovery Active:</strong> %s
@@ -465,7 +470,7 @@ func HTML(w io.Writer, results []verify.Result, reportTitle string) error {
 	fmt.Fprintf(w, `    </div>
 
     <div class="footer">
-      Generated automatically by <a href="https://github.com/chen-yuju/Lazarus" style="color: #818cf8; text-decoration: none;">Lazarus</a> &bull; Ephemeral Database Restoration Drills
+      Generated automatically by <a href="https://github.com/qscgy5713/Lazarus" style="color: #818cf8; text-decoration: none;">Lazarus</a> &bull; Ephemeral Database Restoration Drills
     </div>
   </div>
 </body>

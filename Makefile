@@ -50,6 +50,12 @@ fmt: ## Format Go source code with gofmt
 	@echo "==> Formatting code..."
 	gofmt -w .
 
+.PHONY: ui-css
+ui-css: ## Regenerate the dashboard CSS after editing index.html (needs npx)
+	@echo "==> Generating internal/server/app.css..."
+	printf '@tailwind base;@tailwind components;@tailwind utilities;' | \
+		npx --yes tailwindcss@3.4.17 --input - --content internal/server/index.html --minify --output internal/server/app.css
+
 .PHONY: lint
 lint: ## Run static analysis with go vet
 	@echo "==> Running static analysis..."

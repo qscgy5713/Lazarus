@@ -5,6 +5,7 @@ package verify
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"lazarus/internal/decrypt"
 	"lazarus/internal/fetch"
 	"lazarus/internal/gcsfetch"
+	"lazarus/internal/owned"
 	"lazarus/internal/redischeck"
 	"lazarus/internal/restore"
 	"lazarus/internal/s3fetch"
@@ -46,6 +48,7 @@ const (
 	StageRTO       Stage = "rto"
 	StageSchema    Stage = "schema"
 	StageChecks    Stage = "checks"
+	StageChaos     Stage = "chaos"
 	StagePostHook  Stage = "post_hook"
 	StageDone      Stage = "done"
 )
@@ -96,6 +99,13 @@ type Result struct {
 
 	// Incremental/Differential backup replay chain
 	IncrementalPatchesApplied []string
+	// IncrementalPatchesSkipped are matches older than the base backup, whose
+	// changes the base already contains.
+	IncrementalPatchesSkipped []string
+
+	// VerifiedAt is set by `lazarus export`, whose results come from an
+	// earlier run. Zero means the result is from this run.
+	VerifiedAt time.Time
 
 	// Incident remediation playbook execution result
 	Remediation *RemediationResult
@@ -301,7 +311,7 @@ func runWithSchemaBaseline(ctx context.Context, target config.Target, baseline i
 
 	// Check if chaos testing is enabled for primary backup
 	if target.Chaos.Enabled {
-		corruptPath, cleanupChaos, cErr := createCorruptedBackupCopy(file.Path, target.Chaos.CorruptBytes)
+		corruptPath, cleanupChaos, cErr := createCorruptedBackupCopy(file.Path, target.Chaos.CorruptBytes, corruptMiddle(target.Engine, file))
 		if cErr != nil {
 			result.Stage = StageLocate
 			result.Err = fmt.Errorf("chaos drill setup failed: could not create corrupted copy: %w", cErr)
@@ -315,11 +325,11 @@ func runWithSchemaBaseline(ctx context.Context, target config.Target, baseline i
 		chaosCopy.Path = corruptPath
 		primaryErr, primaryStage = executeSingleDrill(ctx, target, &chaosCopy, baseline, hasBaseline, schemaBaseline, primaryKeep, gpgPassphrase, &result, onProgress)
 		if primaryErr == nil {
-			// Corrupted backup unexpectedly passed
+			// The drill's whole question is whether corruption gets caught.
 			result.ChaosPassed = false
-			result.ChaosMessage = fmt.Sprintf("Chaos drill warning: corrupted primary backup %s unexpectedly passed restore", filepath.Base(file.Path))
-			result.Stage = StageDone
-			result.Passed = true
+			result.ChaosMessage = fmt.Sprintf("Chaos drill failed: corrupted copy of %s passed restore and every check, so real corruption would go unnoticed", filepath.Base(file.Path))
+			result.Stage = StageChaos
+			result.Err = errors.New(result.ChaosMessage)
 			return
 		}
 	} else {
@@ -375,6 +385,7 @@ func runWithSchemaBaseline(ctx context.Context, target config.Target, baseline i
 			result.PeakMemoryBytes = fbResult.PeakMemoryBytes
 			result.DiskFootprintBytes = fbResult.DiskFootprintBytes
 			result.IncrementalPatchesApplied = fbResult.IncrementalPatchesApplied
+			result.IncrementalPatchesSkipped = fbResult.IncrementalPatchesSkipped
 			// The primary attempt may have set these before failing; the
 			// verdict now belongs to the fallback backup.
 			result.HasRPOCheck = fbResult.HasRPOCheck
@@ -465,7 +476,7 @@ func executeSingleDrill(
 		}
 		defer func() {
 			if keepOnFailure && (drillErr != nil || result.Err != nil) {
-				result.DebugHint = fmt.Sprintf("sqlite3 %s", path)
+				result.DebugHint = fmt.Sprintf("sqlite3 %s", filepath.Join(owned.Keep(filepath.Dir(path)), filepath.Base(path)))
 				return
 			}
 			cleanup()
@@ -475,7 +486,7 @@ func executeSingleDrill(
 			return err, StageRestore
 		}
 
-		if err := applyIncrementalPatches(ctx, target, nil, path, gpgPassphrase, result); err != nil {
+		if err := applyIncrementalPatches(ctx, target, file, nil, path, gpgPassphrase, result); err != nil {
 			return err, StageRestore
 		}
 
@@ -501,16 +512,20 @@ func executeSingleDrill(
 		if err != nil {
 			return err, StageRestore
 		}
-		keepRDB := false
-		defer func() {
-			if !keepRDB {
-				cleanupRDB()
-			}
-		}()
+		// Redis holds the dataset in memory once loaded, so the plaintext copy
+		// goes away even when the container is kept for debugging.
+		defer cleanupRDB()
 
 		sbOpts.DataDir = rdbDir
 		sb, err := sandbox.StartWithOptions(ctx, target.Engine, target.Image, sbOpts)
 		if err != nil {
+			// Redis loads the RDB on startup, so exiting there means the backup
+			// itself was rejected.
+			var exited *sandbox.ExitedError
+			if errors.As(err, &exited) {
+				result.LogsTail = exited.Logs
+				return fmt.Errorf("redis could not load the RDB backup: %w", err), StageRestore
+			}
 			return err, StageSandbox
 		}
 		defer func() {
@@ -520,14 +535,13 @@ func executeSingleDrill(
 				logsCancel()
 			}
 			if keepOnFailure && (drillErr != nil || result.Err != nil) {
-				keepRDB = true
 				result.DebugHint = debugHint(sb)
 				return
 			}
 			sb.Stop()
 		}()
 
-		if err := applyIncrementalPatches(ctx, target, sb, "", gpgPassphrase, result); err != nil {
+		if err := applyIncrementalPatches(ctx, target, file, sb, "", gpgPassphrase, result); err != nil {
 			return err, StageRestore
 		}
 
@@ -576,7 +590,7 @@ func executeSingleDrill(
 			return err, StageRestore
 		}
 
-		if err := applyIncrementalPatches(ctx, target, sb, "", gpgPassphrase, result); err != nil {
+		if err := applyIncrementalPatches(ctx, target, file, sb, "", gpgPassphrase, result); err != nil {
 			return err, StageRestore
 		}
 
@@ -679,6 +693,7 @@ func querySandbox(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine
 		args = []string{
 			"mysql",
 			"--user=root",
+			"--default-character-set=utf8mb4",
 			"--skip-column-names", "--batch",
 			"--execute=" + q,
 			sandbox.DBName(),
@@ -771,11 +786,15 @@ func backupPath(f *backup.File) string {
 	return f.Path
 }
 
-// debugHint builds a ready-to-paste command for connecting to a kept sandbox.
+// debugHint marks a sandbox as kept and builds a ready-to-paste command for
+// connecting to it.
 func debugHint(sb *sandbox.Sandbox) string {
+	keepCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sb.Keep(keepCtx)
 	switch sb.Engine {
 	case config.EngineMySQL:
-		return fmt.Sprintf("docker exec -it %s mysql --user=root --password=%s %s",
+		return fmt.Sprintf("docker exec -it %s mysql --default-character-set=utf8mb4 --user=root --password=%s %s",
 			sb.Name, sandbox.Password(), sandbox.DBName())
 	case config.EngineRedis:
 		return fmt.Sprintf("docker exec -it %s redis-cli", sb.Name)
@@ -859,7 +878,7 @@ func RunAllWithProgress(ctx context.Context, targets []config.Target, st *state.
 			var schemaBaseline map[string]int64
 			if st != nil {
 				if ts, ok := st.Get(target.Name); ok {
-					baseline, hasBaseline = ts.LastSizeBytes, true
+					baseline, hasBaseline = ts.LastSizeBytes, ts.LastSizeBytes > 0
 					schemaBaseline = ts.SchemaRowCounts
 				}
 			}
@@ -885,6 +904,11 @@ func RunAllWithProgress(ctx context.Context, targets []config.Target, st *state.
 				}
 				st.Set(target.Name, nextState)
 			}
+			// A failure caused by interrupting the run says nothing about the
+			// backup.
+			if st != nil && (result.Passed || ctx.Err() == nil) {
+				st.SetLastRun(target.Name, runRecord(result))
+			}
 		}(i, target)
 	}
 
@@ -892,17 +916,42 @@ func RunAllWithProgress(ctx context.Context, targets []config.Target, st *state.
 	return results
 }
 
+func runRecord(r Result) state.RunRecord {
+	rec := state.RunRecord{
+		At:         time.Now(),
+		Passed:     r.Passed,
+		Stage:      string(r.Stage),
+		Error:      errString(r.Err),
+		DurationMs: r.Duration.Milliseconds(),
+		RestoreMs:  r.RestoreDuration.Milliseconds(),
+	}
+	if r.Backup != nil {
+		rec.BackupPath, rec.BackupSize, rec.BackupModTime = r.Backup.Path, r.Backup.Size, r.Backup.ModTime
+	}
+	if r.FallbackUsed && !r.ChaosInjected { // chaos falls back by design
+		rec.FallbackMessage = r.FallbackMessage
+	}
+	return rec
+}
+
+// corruptMiddle reports whether chaos should damage the middle of file rather
+// than its header: an uncompressed SQL dump opens with comments, where flipped
+// bytes change nothing.
+func corruptMiddle(engine config.Engine, file *backup.File) bool {
+	return engine != config.EngineSQLite && file.Format == backup.FormatPlainSQL && !file.Compressed && !file.Encrypted
+}
+
 // createCorruptedBackupCopy creates a disposable temporary copy of srcPath in
 // its own temp directory (never inside the production backup directory where a
 // glob/rsync could pick it up) with deliberate byte flips for chaos testing.
-func createCorruptedBackupCopy(srcPath string, corruptBytes int) (path string, cleanup func(), err error) {
+func createCorruptedBackupCopy(srcPath string, corruptBytes int, middle bool) (path string, cleanup func(), err error) {
 	src, err := os.Open(srcPath)
 	if err != nil {
 		return "", nil, err
 	}
 	defer src.Close()
 
-	tmpDir, err := os.MkdirTemp("", "lazarus-chaos-*")
+	tmpDir, err := owned.MkdirTemp("chaos")
 	if err != nil {
 		return "", nil, err
 	}
@@ -943,6 +992,10 @@ func createCorruptedBackupCopy(srcPath string, corruptBytes int) (path string, c
 		offset = 16
 	}
 	n := min(int64(corruptBytes), size-offset)
+	if middle {
+		offset = max(offset, (size-n)/2)
+		n = min(n, size-offset)
+	}
 	window := make([]byte, n)
 	if _, err := tmpFile.ReadAt(window, offset); err != nil {
 		return "", nil, err
@@ -967,6 +1020,7 @@ func isTerminal(f *os.File) bool {
 func applyIncrementalPatches(
 	ctx context.Context,
 	target config.Target,
+	base *backup.File,
 	sb *sandbox.Sandbox,
 	sqlitePath string,
 	gpgPassphrase string,
@@ -997,10 +1051,26 @@ func applyIncrementalPatches(
 		}
 	}
 
-	// Sort chronologically ascending (oldest first to newest)
+	// Oldest first; equal timestamps fall back to the name so the order (and
+	// with it the restored data) is the same on every run.
 	sort.Slice(patchFiles, func(i, j int) bool {
-		return patchFiles[i].ModTime.Before(patchFiles[j].ModTime)
+		a, b := patchFiles[i], patchFiles[j]
+		if !a.ModTime.Equal(b.ModTime) {
+			return a.ModTime.Before(b.ModTime)
+		}
+		return a.Path < b.Path
 	})
+	// The base already contains anything older than itself. A fetched
+	// base is exempt: its time is that of the upload or download, so a patch
+	// taken after the backup but before the upload would be dropped.
+	if target.FetchCommand == "" && target.S3 == nil && target.GCS == nil && target.Azure == nil {
+		first := 0
+		for first < len(patchFiles) && patchFiles[first].ModTime.Before(base.ModTime) {
+			result.IncrementalPatchesSkipped = append(result.IncrementalPatchesSkipped, filepath.Base(patchFiles[first].Path))
+			first++
+		}
+		patchFiles = patchFiles[first:]
+	}
 
 	restoreOpts := restore.Options{
 		GPGPassphrase: gpgPassphrase,
@@ -1019,6 +1089,9 @@ func applyIncrementalPatches(
 			}
 		}
 		result.IncrementalPatchesApplied = append(result.IncrementalPatchesApplied, patchBase)
+	}
+	if target.Engine == config.EngineSQLite {
+		return sqlitecheck.DisableWAL(sqlitePath) // a patch may have switched it on
 	}
 
 	return nil

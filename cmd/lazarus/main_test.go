@@ -397,7 +397,49 @@ state_file: ` + filepath.Join(t.TempDir(), "missing-state.json") + `
 	}
 	// No state file entry means no evidence of a successful run; the audit
 	// report must not present the target as passing.
-	if !strings.Contains(string(content), "no successful verification recorded") {
+	if !strings.Contains(string(content), "no verification recorded") {
 		t.Errorf("exported HTML should flag the never-verified target")
+	}
+}
+
+func TestExportReportsLatestFailure(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 not installed")
+	}
+	dir := t.TempDir()
+	db := filepath.Join(dir, "b.db")
+	if out, err := exec.Command("sqlite3", db, "CREATE TABLE t(x); INSERT INTO t VALUES (1);").CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3: %v: %s", err, out)
+	}
+	cfg := writeConfig(t, fmt.Sprintf(`
+targets:
+  - name: db
+    engine: sqlite
+    path: %s
+    checks: [{name: rows, sql: "SELECT count(*) FROM t", expect_min: 1}]
+state_file: %s
+`, db, filepath.Join(dir, "state.json")))
+	export := func() string {
+		out := filepath.Join(dir, "audit.html")
+		if _, stderr, code, err := runLazarus("export", "--config", cfg, "--output", out, "--format", "html"); err != nil || code != 0 {
+			t.Fatalf("export: code %d, %v: %s", code, err, stderr)
+		}
+		body, _ := os.ReadFile(out)
+		return string(body)
+	}
+	if _, stderr, code, _ := runLazarus("--config", cfg); code != 0 {
+		t.Fatalf("first run failed: %s", stderr)
+	}
+	if !strings.Contains(export(), "ALL DRILLS PASSED") {
+		t.Fatal("a passing run should export as passed")
+	}
+	if err := os.WriteFile(db, []byte("SQLite format 3\x00 garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, code, _ := runLazarus("--config", cfg); code == 0 {
+		t.Fatal("corrupt backup passed")
+	}
+	if strings.Contains(export(), "ALL DRILLS PASSED") {
+		t.Error("export claims success although the latest run failed")
 	}
 }

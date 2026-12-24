@@ -14,7 +14,7 @@ COPY . .
 RUN CGO_ENABLED=0 go build -ldflags "-s -w -X main.version=${VERSION}" -o /lazarus ./cmd/lazarus
 
 FROM alpine:3.20
-RUN apk add --no-cache docker-cli sqlite gnupg age ca-certificates \
+RUN apk add --no-cache docker-cli sqlite gnupg age ca-certificates tzdata \
     && addgroup -S -g 10001 lazarus \
     && adduser -S -u 10001 -G lazarus -h /var/lib/lazarus lazarus \
     && mkdir -p /var/lib/lazarus /etc/lazarus \

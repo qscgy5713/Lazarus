@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -847,6 +848,24 @@ targets:
 	fmt.Printf("✓ Created %s successfully! Run `lazarus --config %s` to start disaster recovery drill.\n", targetFile, targetFile)
 }
 
+func applyRunRecord(r *verify.Result, run state.RunRecord) {
+	r.VerifiedAt = run.At
+	r.Passed = run.Passed
+	r.Stage = verify.Stage(run.Stage)
+	r.Duration = time.Duration(run.DurationMs) * time.Millisecond
+	r.RestoreDuration = time.Duration(run.RestoreMs) * time.Millisecond
+	if run.Error != "" {
+		r.Err = errors.New(run.Error)
+	}
+	if run.BackupPath != "" {
+		r.Backup = &backup.File{Path: run.BackupPath, Size: run.BackupSize, ModTime: run.BackupModTime}
+	}
+	if run.FallbackMessage != "" {
+		r.FallbackUsed = true
+		r.FallbackMessage = run.FallbackMessage
+	}
+}
+
 func exportCommand(args []string) {
 	fs := flag.NewFlagSet("export", flag.ExitOnError)
 	configPath := fs.String("config", "lazarus.yml", "path to lazarus config file")
@@ -882,22 +901,18 @@ func exportCommand(args []string) {
 			Target: t.Name,
 			Tags:   t.Tags,
 			SLARTO: t.SLARTO,
-			Stage:  verify.StageDone,
-			Passed: true,
+			Stage:  verify.StageLocate,
 		}
-		if ts, ok := st.Get(t.Name); ok && ts.LastSizeBytes > 0 {
-			r.Backup = &backup.File{
-				Path:    t.Path,
-				Size:    ts.LastSizeBytes,
-				ModTime: ts.UpdatedAt,
-			}
-		} else {
-			// The state file only records successful runs; without an entry
-			// there is no evidence this target ever verified, and an audit
-			// report must not claim it did.
-			r.Passed = false
-			r.Stage = verify.StageLocate
-			r.Err = fmt.Errorf("no successful verification recorded in state file %q", cfg.StateFile)
+		// An audit report must reflect the latest run: a past success says
+		// nothing once the target has started failing.
+		ts, ok := st.Get(t.Name)
+		switch {
+		case ok && ts.LastRun != nil:
+			applyRunRecord(&r, *ts.LastRun)
+		case ok:
+			r.Err = fmt.Errorf("state file %q predates run outcomes; run a drill again before exporting", cfg.StateFile)
+		default:
+			r.Err = fmt.Errorf("no verification recorded in state file %q", cfg.StateFile)
 		}
 		results = append(results, r)
 	}

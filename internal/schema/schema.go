@@ -69,7 +69,7 @@ func introspectionQuery(engine config.Engine) string {
 		// Check table non-emptiness across all user schemas using LIMIT 1
 		// (avoiding full-table scans on multi-GB dumps while keeping public
 		// table names unqualified for compatibility with schema_baseline).
-		return `SELECT CASE WHEN schemaname = 'public' THEN tablename ELSE schemaname || '.' || tablename END, (xpath('/row/cnt/text()', query_to_xml(format('SELECT count(*) AS cnt FROM (SELECT 1 FROM %I.%I LIMIT 1) _t', schemaname, tablename), false, true, '')))[1]::text::bigint FROM pg_catalog.pg_tables WHERE schemaname NOT LIKE 'pg_%' AND schemaname <> 'information_schema' ORDER BY schemaname, tablename;`
+		return `SELECT CASE WHEN schemaname = 'public' THEN tablename ELSE schemaname || '.' || tablename END, (xpath('/row/cnt/text()', query_to_xml(format('SELECT count(*) AS cnt FROM (SELECT 1 FROM %I.%I LIMIT 1) _t', schemaname, tablename), false, true, '')))[1]::text::bigint FROM pg_catalog.pg_tables WHERE schemaname !~ '^pg_' AND schemaname <> 'information_schema' ORDER BY schemaname, tablename;`
 	case config.EngineMySQL:
 		return "SELECT table_name, COALESCE(table_rows, -1) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name;"
 	case config.EngineSQLite:

@@ -308,6 +308,9 @@ func restoreCommand(engine config.Engine, file *backup.File) ([]string, error) {
 		return []string{
 			"mysql",
 			"--user=root",
+			// mysqldump writes utf8mb4 unless told otherwise; a dump without its
+			// own SET NAMES would be mangled by the client's latin1 default.
+			"--default-character-set=utf8mb4",
 			sandbox.DBName(),
 		}, nil
 

@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"lazarus/internal/config"
+	"lazarus/internal/owned"
 )
 
 func TestConstantsAndHelpers(t *testing.T) {
@@ -123,5 +125,37 @@ func TestFootprintNotRunning(t *testing.T) {
 	empty := &Sandbox{}
 	if _, err := empty.Footprint(context.Background()); err == nil {
 		t.Error("expected error for empty sandbox, got nil")
+	}
+}
+
+func TestNewNameIsUnique(t *testing.T) {
+	seen := map[string]bool{}
+	for range 1000 {
+		n := newName()
+		if seen[n] {
+			t.Fatalf("duplicate name %s", n)
+		}
+		seen[n] = true
+	}
+}
+
+func TestOrphanedContainer(t *testing.T) {
+	now := time.Now()
+	created := func(ago time.Duration) string { return fmt.Sprint(now.Add(-ago).Unix()) }
+	self := fmt.Sprintf("%s\t%d", owned.HostID(), os.Getppid())
+	for _, tc := range []struct {
+		name, line string
+		want       bool
+	}{
+		{"live owner, long restore", "lazarus-verify-1\t" + created(5*time.Hour) + "\t" + self, false},
+		{"other host, recent", "lazarus-verify-1\t" + created(5*time.Hour) + "\tffffffff\t1", false},
+		{"other host, ancient", "lazarus-verify-1\t" + created(48*time.Hour) + "\tffffffff\t1", true},
+		{"kept for debugging", "lazarus-kept-1\t" + created(48*time.Hour) + "\tffffffff\t1", false},
+		{"no creation time", "x\t\t\t", false},
+		{"no output", "", false},
+	} {
+		if _, got := orphanedContainer(tc.line, now, 2*time.Hour); got != tc.want {
+			t.Errorf("%s: orphaned = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -48,3 +48,12 @@
 - [x] 沙箱、還原與檢查：預設 `no-new-privileges`/`pids-limit`、Docker `--volumes` 清理、`restore` 解密/解壓後 `Peek(5)` 偵測 `PGDMP`、強化 Mongo/Redis/Postgres/MySQL 錯誤偵測與分離 stderr、`roles.go` 跳過 `COPY` 區塊與隨機 dollar-quote tag、SQLite 禁 dot-command/`ATTACH` + `-readonly`/`-safe` + 0-byte 檔頭檢查、Redis RDB 0-byte 檔頭檢查與清理、`check.go` RPO `TIMESTAMPTZ`/微秒奈秒 epoch 與未來時間防呆、`inspect` 檢查 `IsRegular()`
 - [x] 通知、設定、排程、Schema、Verify 與 CLI：`notify` 平台長度/跳脫/Fallback 橫幅/SMTP CRLF 與 timeout、`config` 啟用 `KnownFields` 與邊界檢查、`schedule` 支援 `mon-sun` 與 `5/1`、`schema` 精確列數查詢與持久化 baseline、`verify` SQLite patch 改 stdin 導入/Chaos 複製完整屬性/`CleanupBackup` 順序/hook 過濾敏感環境變數與 process group kill、Worker 強制上報與單一 heartbeat goroutine、`runDaemon` 檢查 `next.IsZero()`
 - [x] DevOps、CI/CD 與文件：修補 `action.yml` Script Injection 與 Release 下載驗章、`Dockerfile` 補裝 `age` 與非 root、強化 `docker-compose.yml`/K8s/systemd/E2E 腳本、同步 `doc/plan.md`、`doc/worklog.md` 與 `doc/todo.md`
+
+## 全專案 CR 修正 (2026-12-24)
+- [x] RPO 時區、export 最近結果、fallback 降級狀態、未來時間戳記
+- [x] cron 日光節約時間、狀態檔保護、稽核紀錄上限、Worker 清除
+- [x] 回收器擁有者判斷、Redis 暫存明文、容器撞名
+- [x] MySQL utf8mb4、SQLite WAL、損壞 RDB、`pg_` schema 篩選、時區資料、Compose `/tmp`
+- [x] 增量補丁過濾與排序、Chaos 判定、PagerDuty 事件、雲端備份時間
+- [x] 儀表板 CSS 內嵌與 CSP、專案連結、README 設定名稱
+- [x] 每項補上回歸測試或以 Docker 實測

@@ -205,6 +205,9 @@ func query(ctx context.Context, sb *sandbox.Sandbox, engine config.Engine, sql s
 		args = []string{
 			"mysql",
 			"--user=root",
+			// The image's client defaults to latin1, which breaks non-ASCII
+			// literals in checks.
+			"--default-character-set=utf8mb4",
 			"--skip-column-names", "--batch",
 			"--execute=" + sql,
 			sandbox.DBName(),
@@ -304,7 +307,11 @@ func parseScalar(raw string) (int64, error) {
 
 // EvaluateRPO evaluates whether the retrieved timestamp falls within the max allowed RPO lag.
 func EvaluateRPO(raw string, c config.Check) (bool, time.Duration, string) {
-	tRecord, err := ParseTimestamp(raw)
+	loc, err := time.LoadLocation(c.Timezone) // empty means UTC
+	if err != nil {
+		return false, 0, fmt.Sprintf("invalid timezone %q for RPO check: %v", c.Timezone, err)
+	}
+	tRecord, err := ParseTimestampIn(raw, loc)
 	if err != nil {
 		return false, 0, fmt.Sprintf("invalid timestamp for RPO check: %v", err)
 	}
@@ -312,7 +319,8 @@ func EvaluateRPO(raw string, c config.Check) (bool, time.Duration, string) {
 	// Reject implausibly far-future timestamps (e.g. misparsed epoch units or
 	// corrupted clocks) instead of silently passing with lag=0.
 	if tRecord.After(now.Add(5 * time.Minute)) {
-		return false, 0, fmt.Sprintf("invalid timestamp for RPO check: %s is in the future", tRecord.Format(time.RFC3339))
+		return false, 0, fmt.Sprintf("invalid timestamp for RPO check: %s is in the future (values without an offset are read as %s; set timezone if the database stores local time)",
+			tRecord.Format(time.RFC3339), loc)
 	}
 	var lag time.Duration
 	if now.After(tRecord) {
@@ -325,8 +333,15 @@ func EvaluateRPO(raw string, c config.Check) (bool, time.Duration, string) {
 	return true, lag, ""
 }
 
-// ParseTimestamp parses a timestamp string from various standard formats or epoch values.
+// ParseTimestamp parses a timestamp string from various standard formats or
+// epoch values, reading values without an offset as UTC.
 func ParseTimestamp(raw string) (time.Time, error) {
+	return ParseTimestampIn(raw, time.UTC)
+}
+
+// ParseTimestampIn is ParseTimestamp with values that carry no offset of their
+// own (e.g. MySQL DATETIME) read as local time in loc.
+func ParseTimestampIn(raw string, loc *time.Location) (time.Time, error) {
 	cleaned := strings.TrimSpace(raw)
 	cleaned = strings.Trim(cleaned, `"'`)
 	cleaned = strings.TrimSpace(cleaned)
@@ -381,7 +396,7 @@ func ParseTimestamp(raw string) (time.Time, error) {
 	}
 
 	for _, layout := range layouts {
-		if t, err := time.Parse(layout, cleaned); err == nil {
+		if t, err := time.ParseInLocation(layout, cleaned, loc); err == nil {
 			return t.UTC(), nil
 		}
 	}

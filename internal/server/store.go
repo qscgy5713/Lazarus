@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +26,11 @@ type Store struct {
 	// started lets RequeueExpiredClaims give workers one heartbeat window
 	// to re-register after a restart (the worker registry isn't persisted).
 	started time.Time
+	// loadErr is set when existing state could not be read. Saving is then
+	// refused: it would replace the unread history with an empty one.
+	loadErr error
+	// dirty marks changes not yet on disk; see FlushIfDirty.
+	dirty bool
 }
 
 type persistedState struct {
@@ -45,6 +51,13 @@ const (
 	uiHistoryLen = 20
 	maxReports   = 50
 	maxAudit     = 20000
+	// maxLoginFailures caps failed logins separately: anyone can cause them,
+	// and they must not push real operator actions out of the log.
+	maxLoginFailures = 1000
+	auditLoginFailed = "login_failed"
+	// workerRetention is how long an offline worker stays listed. IDs contain
+	// the PID by default, so every restart registers a new one.
+	workerRetention = 24 * time.Hour
 )
 
 func NewStore(filePath string, overdueThreshold time.Duration) *Store {
@@ -89,7 +102,12 @@ func (s *Store) RecordReportBy(report InboundReport, reporter string) {
 	now := time.Now().UTC()
 	if report.Timestamp != "" {
 		if t, err := time.Parse(time.RFC3339, report.Timestamp); err == nil {
-			now = t
+			// A drill can't finish in the future. Trusting a runner's fast
+			// clock would make every later report look stale and keep the
+			// target from ever going overdue.
+			if t.Before(now) {
+				now = t
+			}
 		}
 	}
 
@@ -154,10 +172,21 @@ func (s *Store) RecordReportBy(report InboundReport, reporter string) {
 				rec.SLARTO = (time.Duration(res.SLARTOMs) * time.Millisecond).String()
 			}
 
-			if res.Passed {
-				rec.Status = StatusHealthy
-			} else {
+			rec.FallbackUsed = res.degraded()
+			rec.FallbackRPOSec = 0
+			rec.FallbackMessage = ""
+			if rec.FallbackUsed {
+				rec.FallbackRPOSec = res.FallbackRPOSec
+				rec.FallbackMessage = res.FallbackMessage
+			}
+
+			switch {
+			case !res.Passed:
 				rec.Status = StatusFailed
+			case rec.FallbackUsed:
+				rec.Status = StatusDegraded
+			default:
+				rec.Status = StatusHealthy
 			}
 		}
 
@@ -183,6 +212,7 @@ func (s *Store) RecordReportBy(report InboundReport, reporter string) {
 			HasRPOCheck:               res.HasRPOCheck,
 			MaxRPOLagSec:              res.MaxRPOLagSec,
 			RPOViolated:               res.RPOViolated,
+			FallbackUsed:              res.degraded(),
 			ReportedBy:                reporter,
 		}
 		rec.RecentHistory = append(rec.RecentHistory, histRec)
@@ -276,8 +306,26 @@ func (s *Store) RecordAudit(actor Principal, action, target, remoteAddr, detail 
 		RemoteAddr: remoteAddr,
 		Detail:     detail,
 	})
+	if action == auditLoginFailed {
+		// Rewriting the whole state file per bad guess would let anyone keep
+		// the disk busy; FlushIfDirty picks these up shortly.
+		s.dirty = true
+		return
+	}
 	s.save()
 }
+
+// FlushIfDirty persists changes that were not written immediately.
+func (s *Store) FlushIfDirty() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dirty {
+		s.save()
+	}
+}
+
+// LoadError reports why existing state could not be read, if it couldn't.
+func (s *Store) LoadError() error { return s.loadErr }
 
 func (s *Store) recordAuditLocked(e AuditEvent) {
 	s.audit = append(s.audit, e)
@@ -285,6 +333,22 @@ func (s *Store) recordAuditLocked(e AuditEvent) {
 }
 
 func (s *Store) pruneAuditLocked() {
+	excess := -maxLoginFailures
+	for i := range s.audit {
+		if s.audit[i].Action == auditLoginFailed {
+			excess++
+		}
+	}
+	if excess > 0 {
+		s.audit = slices.DeleteFunc(s.audit, func(e AuditEvent) bool {
+			if e.Action != auditLoginFailed || excess == 0 {
+				return false
+			}
+			excess-- // oldest first
+			return true
+		})
+	}
+
 	cutoff := time.Now().Add(-s.retention)
 	start := 0
 	for start < len(s.audit) && s.audit[start].Time.Before(cutoff) {
@@ -346,9 +410,18 @@ func (s *Store) RegisterWorker(w WorkerRecord) bool {
 	if w.Status == "" {
 		w.Status = WorkerStatusOnline
 	}
+	s.pruneWorkersLocked()
 	_, existed := s.workers[w.ID]
 	s.workers[w.ID] = &w
 	return !existed
+}
+
+func (s *Store) pruneWorkersLocked() {
+	for id, w := range s.workers {
+		if time.Since(w.LastHeartbeat) > workerRetention {
+			delete(s.workers, id)
+		}
+	}
 }
 
 func (s *Store) HeartbeatWorker(id string, currentTask string, status WorkerStatus) bool {
@@ -377,6 +450,7 @@ func (s *Store) GetWorkers() []WorkerRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.pruneWorkersLocked()
 	now := time.Now().UTC()
 	out := make([]WorkerRecord, 0, len(s.workers))
 	for _, w := range s.workers {
@@ -568,6 +642,8 @@ func (s *Store) GetSummaryFiltered(tagFilter string) Summary {
 			sum.Healthy++
 		case StatusFailed:
 			sum.Failed++
+		case StatusDegraded:
+			sum.Degraded++
 		case StatusOverdue:
 			sum.Overdue++
 		case StatusMuted:
@@ -745,7 +821,8 @@ func (s *Store) load() {
 	data, err := os.ReadFile(s.filePath)
 	if err != nil {
 		if !os.IsNotExist(err) {
-			log.Printf("lazarus-server: warning: could not read state file %q: %v", s.filePath, err)
+			s.loadErr = fmt.Errorf("could not read state file %q: %w", s.filePath, err)
+			log.Printf("lazarus-server: ERROR: %v", s.loadErr)
 		}
 		return
 	}
@@ -755,11 +832,25 @@ func (s *Store) load() {
 		if bErr := os.WriteFile(backupPath, data, 0600); bErr == nil {
 			log.Printf("lazarus-server: ERROR: corrupt state file %q (%v); preserved copy at %q", s.filePath, err, backupPath)
 		} else {
-			log.Printf("lazarus-server: ERROR: corrupt state file %q: %v", s.filePath, err)
+			s.loadErr = fmt.Errorf("corrupt state file %q (%v) and its copy could not be saved: %w", s.filePath, err, bErr)
+			log.Printf("lazarus-server: ERROR: %v", s.loadErr)
 		}
 		return
 	}
+	now := time.Now().UTC()
 	for _, t := range state.Targets {
+		if t == nil {
+			continue
+		}
+		// Unstick targets that an older version stamped with a future time.
+		if t.LastDrilledAt.After(now) {
+			t.LastDrilledAt = now
+		}
+		for i := range t.RecentHistory {
+			if t.RecentHistory[i].DrilledAt.After(now) {
+				t.RecentHistory[i].DrilledAt = now
+			}
+		}
 		s.pruneHistory(t)
 		s.targets[t.Name] = t
 	}
@@ -772,7 +863,8 @@ func (s *Store) load() {
 }
 
 func (s *Store) save() {
-	if s.filePath == "" {
+	s.dirty = true // until written, so FlushIfDirty retries a failed save
+	if s.filePath == "" || s.loadErr != nil {
 		return
 	}
 	targetsList := make([]*TargetRecord, 0, len(s.targets))
@@ -824,7 +916,9 @@ func (s *Store) save() {
 	}
 	if err := os.Rename(tmpPath, s.filePath); err != nil {
 		log.Printf("lazarus-server: ERROR: rename state file %q failed: %v", s.filePath, err)
+		return
 	}
+	s.dirty = false
 }
 
 // SeedDemoData populates representative drill records (healthy, failed, and overdue) for demonstration.

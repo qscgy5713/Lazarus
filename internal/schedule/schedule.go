@@ -140,22 +140,23 @@ func parseValue(v string, names map[string]int) (int, error) {
 
 // Next returns the first matching time strictly after t, truncated to the
 // minute. It returns the zero time if nothing matches within 5 years (only
-// possible for impossible dates such as "0 0 30 2 *").
+// possible for impossible dates such as "0 0 30 2 *"). A slot inside the hour
+// skipped by daylight saving does not run that day.
 func (s *Schedule) Next(t time.Time) time.Time {
 	t = t.Truncate(time.Minute).Add(time.Minute)
 	limit := t.AddDate(5, 0, 0)
 
 	for t.Before(limit) {
 		if s.month&(1<<uint(t.Month())) == 0 {
-			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, t.Location())
+			t = forward(t, time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, t.Location()))
 			continue
 		}
 		if !s.dayMatches(t) {
-			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, t.Location())
+			t = forward(t, time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, t.Location()))
 			continue
 		}
 		if s.hour&(1<<uint(t.Hour())) == 0 {
-			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, t.Location())
+			t = nextHour(t)
 			continue
 		}
 		if s.minute&(1<<uint(t.Minute())) == 0 {
@@ -165,6 +166,22 @@ func (s *Schedule) Next(t time.Time) time.Time {
 		return t
 	}
 	return time.Time{}
+}
+
+// nextHour advances in absolute time: building the next wall-clock hour with
+// time.Date would return an hour skipped by daylight saving as the hour before
+// it, and Next would never get past the transition.
+func nextHour(t time.Time) time.Time {
+	return t.Add(time.Duration(60-t.Minute()) * time.Minute)
+}
+
+// forward returns next, unless a midnight skipped by daylight saving made
+// time.Date resolve it to a moment that is not after t.
+func forward(t, next time.Time) time.Time {
+	if next.After(t) {
+		return next
+	}
+	return nextHour(t)
 }
 
 func (s *Schedule) dayMatches(t time.Time) bool {

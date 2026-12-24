@@ -6,19 +6,20 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"lazarus/internal/config"
+	"lazarus/internal/owned"
 )
 
 const (
@@ -60,10 +61,33 @@ func (s *Sandbox) containerName() string {
 	return s.Name
 }
 
-// nameCounter disambiguates sandbox names started within the same
-// nanosecond — a real possibility once targets are verified in parallel,
-// where a UnixNano timestamp alone isn't guaranteed unique.
-var nameCounter atomic.Uint64
+// newName returns a container name no other process can pick: a clash would
+// not only fail the drill, its cleanup would remove the other one's container.
+func newName() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("lazarus-verify-%d-%s", time.Now().Unix(), hex.EncodeToString(b))
+}
+
+// keptPrefix marks containers kept by --keep-on-failure; the reaper leaves
+// them alone.
+const keptPrefix = "lazarus-kept-"
+
+// ExitedError means the container stopped on its own before the database was
+// ready, e.g. redis-server rejecting a corrupt RDB file.
+type ExitedError struct {
+	Engine   config.Engine
+	ExitCode string
+	Logs     string
+}
+
+func (e *ExitedError) Error() string {
+	msg := fmt.Sprintf("%s exited with code %s before becoming ready", e.Engine, e.ExitCode)
+	if e.Logs != "" {
+		msg += ": " + e.Logs
+	}
+	return msg
+}
 
 // Options configures optional sandbox resource constraints and storage mounts.
 type Options struct {
@@ -131,14 +155,16 @@ func StartWithOptions(ctx context.Context, engine config.Engine, image string, o
 		return nil, fmt.Errorf("invalid sandbox data_dir %q", opts.DataDir)
 	}
 
-	name := fmt.Sprintf("lazarus-verify-%d-%d", time.Now().UnixNano(), nameCounter.Add(1))
+	name := newName()
 
 	args := []string{
-		"run", "--detach", "--name", name, "--rm", "--network", netMode,
+		"run", "--detach", "--name", name, "--network", netMode,
 		"--security-opt=no-new-privileges:true",
 		"--pids-limit=1024",
 		"--label", "lazarus.sandbox=true",
 		"--label", fmt.Sprintf("lazarus.created_at=%d", time.Now().Unix()),
+		"--label", "lazarus.host=" + owned.HostID(),
+		"--label", fmt.Sprintf("lazarus.pid=%d", os.Getpid()),
 	}
 	if opts.ReadOnlyRootfs {
 		args = append(args,
@@ -157,7 +183,13 @@ func StartWithOptions(ctx context.Context, engine config.Engine, image string, o
 		args = append(args, "--cpus", opts.CPUs)
 	}
 	if opts.DataDir != "" {
-		args = append(args, "--mount", fmt.Sprintf("type=bind,source=%s,target=/data", opts.DataDir))
+		args = append(args, "--mount", fmt.Sprintf("type=bind,source=%s,target=/data,readonly", opts.DataDir))
+		if engine == config.EngineRedis {
+			// The image's entrypoint chowns /data to the redis user, after which
+			// a non-root runner can't delete the plaintext backup from the host.
+			// Skip it, keeping only the capability needed to read the 0600 file.
+			args = append(args, "--entrypoint", "redis-server", "--cap-drop=ALL", "--cap-add=DAC_OVERRIDE")
+		}
 	}
 
 	switch engine {
@@ -185,7 +217,10 @@ func StartWithOptions(ctx context.Context, engine config.Engine, image string, o
 	}
 	args = append(args, image)
 	if engine == config.EngineRedis {
-		args = append(args, "redis-server", "--dir", "/data", "--appendonly", "no", "--save", "")
+		if opts.DataDir == "" {
+			args = append(args, "redis-server")
+		}
+		args = append(args, "--dir", "/data", "--appendonly", "no", "--save", "")
 	}
 
 	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
@@ -340,6 +375,9 @@ func (s *Sandbox) waitReady(ctx context.Context, readyTimeout time.Duration) err
 		err := s.ping(probeCtx)
 		probeCancel()
 		if err != nil {
+			if exited := s.exited(ctx); exited != nil {
+				return exited
+			}
 			lastErr = err
 			consecutive = 0
 		} else {
@@ -349,6 +387,31 @@ func (s *Sandbox) waitReady(ctx context.Context, readyTimeout time.Duration) err
 			}
 		}
 		timer.Reset(readyPollInterval)
+	}
+}
+
+// exited returns an *ExitedError if the container is no longer running, so a
+// database that refuses to start fails right away and with its own logs.
+func (s *Sandbox) exited(ctx context.Context) error {
+	name := s.containerName()
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name).Output()
+	if err != nil {
+		return nil
+	}
+	status, code, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
+	if status != "exited" && status != "dead" {
+		return nil
+	}
+	return &ExitedError{Engine: s.Engine, ExitCode: code, Logs: s.LogsTail(ctx, 20)}
+}
+
+// Keep renames the container so the orphan reaper never removes it.
+func (s *Sandbox) Keep(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := keptPrefix + strings.TrimPrefix(s.Name, "lazarus-verify-")
+	if exec.CommandContext(ctx, "docker", "rename", s.Name, kept).Run() == nil {
+		s.Name = kept
 	}
 }
 
@@ -395,54 +458,49 @@ func User() string { return dbUser }
 // Password is the sandbox database password.
 func Password() string { return dbPassword }
 
-// ReapOrphans scans for leftover lazarus sandbox containers that have exceeded
-// maxAge and force-removes them to prevent host resource starvation.
-// Also cleans up lingering /tmp/lazarus-sqlite-* files older than maxAge.
+// ReapOrphans force-removes sandbox containers and temp directories left
+// behind by runs that died. A resource whose owning process is still alive, or
+// can't be checked, is only removed after owned.UnknownOwnerMaxAge; containers
+// kept by --keep-on-failure are never removed.
 func ReapOrphans(ctx context.Context, maxAge time.Duration) (int, error) {
 	if maxAge <= 0 {
 		maxAge = 2 * time.Hour
 	}
-	reaped := 0
+	owned.ReapTemp(maxAge)
 
-	// 1. Docker containers with lazarus.sandbox=true label
 	out, err := exec.CommandContext(ctx, "docker", "ps", "-a",
 		"--filter", "label=lazarus.sandbox=true",
-		"--format", `{{.ID}}\t{{.Label "lazarus.created_at"}}`,
+		"--format", `{{.Names}}\t{{.Label "lazarus.created_at"}}\t{{.Label "lazarus.host"}}\t{{.Label "lazarus.pid"}}`,
 	).Output()
-
-	if err == nil {
-		cutoffUnix := time.Now().Add(-maxAge).Unix()
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		for _, l := range lines {
-			parts := strings.Split(l, "\t")
-			if len(parts) >= 1 && strings.TrimSpace(parts[0]) != "" {
-				id := strings.TrimSpace(parts[0])
-				createdAtUnix := int64(0)
-				if len(parts) >= 2 {
-					createdAtUnix, _ = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-				}
-				// If createdAt timestamp is older than cutoff, or not recorded, reap it
-				if createdAtUnix == 0 || createdAtUnix < cutoffUnix {
-					if rmErr := exec.CommandContext(ctx, "docker", "rm", "--force", "--volumes", id).Run(); rmErr == nil {
-						reaped++
-					}
-				}
-			}
+	if err != nil {
+		return 0, nil // no Docker here (e.g. SQLite-only hosts)
+	}
+	reaped := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		name, orphan := orphanedContainer(line, time.Now(), maxAge)
+		if !orphan {
+			continue
+		}
+		if exec.CommandContext(ctx, "docker", "rm", "--force", "--volumes", name).Run() == nil {
+			reaped++
 		}
 	}
-
-	// 2. Lingering sqlite and redis temp artifacts in os.TempDir()
-	cutoff := time.Now().Add(-maxAge)
-	for _, pat := range []string{"lazarus-sqlite-*", "lazarus-redis-*"} {
-		matches, _ := filepath.Glob(filepath.Join(os.TempDir(), pat))
-		for _, m := range matches {
-			if info, err := os.Stat(m); err == nil && info.ModTime().Before(cutoff) {
-				_ = os.RemoveAll(m)
-			}
-		}
-	}
-
 	return reaped, nil
+}
+
+// orphanedContainer parses one line of ReapOrphans' docker ps output.
+func orphanedContainer(line string, now time.Time, maxAge time.Duration) (string, bool) {
+	parts := strings.Split(line, "\t")
+	name := strings.TrimSpace(parts[0])
+	if len(parts) != 4 || name == "" || strings.HasPrefix(name, keptPrefix) {
+		return name, false
+	}
+	created, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	if err != nil {
+		return name, false
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(parts[3]))
+	return name, owned.Expired(strings.TrimSpace(parts[2]), pid, now.Sub(time.Unix(created, 0)), maxAge)
 }
 
 // ResourceFootprint holds container RAM and disk usage measurements.

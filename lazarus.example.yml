@@ -186,6 +186,7 @@ targets:
     # Incremental / Differential Backup Chain Replay:
     # Applies multi-stage incremental or WAL SQL patches in chronological order
     # after the base backup is restored, proving the full delta recovery chain.
+    # Patches older than the base are skipped (only for a local base).
     # incremental_patches:
     #   - /backups/postgres/diff-*.sql.gz
 
@@ -239,6 +240,9 @@ targets:
       - name: latest order timestamp adheres to RPO
         sql: SELECT max(created_at) FROM orders
         max_rpo: 1h
+        # Zone of timestamps that carry no offset (default UTC). Can also be set
+        # on the target. Set it when the column stores local time.
+        # timezone: Asia/Taipei
 
   - name: production-mysql
     engine: mysql

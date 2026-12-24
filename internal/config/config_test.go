@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -883,5 +884,35 @@ targets:
 `)
 	if _, err := Load(missingSMTP); err == nil {
 		t.Errorf("format: email without smtp should fail validation when when != never")
+	}
+}
+
+func TestTimezoneInheritedAndValidated(t *testing.T) {
+	base := `
+targets:
+  - name: db
+    engine: mysql
+    path: /b.sql
+    timezone: %s
+    checks:
+      - {name: a, sql: "SELECT 1", max_rpo: 1h}
+      - {name: b, sql: "SELECT 1", max_rpo: 1h, timezone: Europe/Berlin}
+`
+	load := func(zone string) (*Config, error) {
+		path := filepath.Join(t.TempDir(), "c.yml")
+		if err := os.WriteFile(path, []byte(fmt.Sprintf(base, zone)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	cfg, err := load("Asia/Taipei")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, b := cfg.Targets[0].Checks[0].Timezone, cfg.Targets[0].Checks[1].Timezone; a != "Asia/Taipei" || b != "Europe/Berlin" {
+		t.Errorf("check timezones = %q, %q", a, b)
+	}
+	if _, err := load("Asia/Taipeh"); err == nil {
+		t.Error("expected an unknown timezone to be rejected")
 	}
 }

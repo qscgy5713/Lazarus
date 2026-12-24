@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // timezone and schedule must work on hosts without zoneinfo
 
 	"gopkg.in/yaml.v3"
 
@@ -249,6 +250,11 @@ type Target struct {
 	// when disaster recovery drills encounter failures.
 	Remediation *RemediationConfig `yaml:"remediation"`
 
+	// Timezone is the IANA zone (e.g. "Asia/Taipei") assumed for max_rpo
+	// timestamps that carry no offset of their own, such as MySQL DATETIME.
+	// Empty means UTC. A check can override it.
+	Timezone string `yaml:"timezone"`
+
 	Checks []Check `yaml:"checks"`
 }
 
@@ -321,6 +327,7 @@ type Check struct {
 	NotPattern   string        `yaml:"expect_not_pattern"` // regex that the output must NOT match
 	MaxRPO       time.Duration `yaml:"max_rpo"`            // maximum acceptable data lag (e.g. "1h", "24h")
 	MaxLag       time.Duration `yaml:"max_lag"`            // alias for max_rpo
+	Timezone     string        `yaml:"timezone"`           // overrides the target's timezone for max_rpo
 }
 
 const (
@@ -602,7 +609,13 @@ func (c *Config) applyDefaultsAndValidate() error {
 			t.AgeIdentity = c.AgeIdentity
 		}
 
+		if err := validateTimezone(t.Timezone); err != nil {
+			return fmt.Errorf("target %q: %w", t.Name, err)
+		}
 		for j := range t.Checks {
+			if t.Checks[j].Timezone == "" {
+				t.Checks[j].Timezone = t.Timezone
+			}
 			if err := validateCheck(t.Name, j, &t.Checks[j]); err != nil {
 				return err
 			}
@@ -658,6 +671,13 @@ func (c *Config) applyNotifyDefaults() error {
 	return nil
 }
 
+func validateTimezone(name string) error {
+	if _, err := time.LoadLocation(name); err != nil {
+		return fmt.Errorf("invalid timezone %q (expected an IANA name such as Asia/Taipei): %w", name, err)
+	}
+	return nil
+}
+
 func validateCheck(targetName string, index int, c *Check) error {
 	if c.SQL == "" && c.Command != "" {
 		c.SQL = c.Command
@@ -670,6 +690,9 @@ func validateCheck(targetName string, index int, c *Check) error {
 	}
 	if c.MaxRPO < 0 || c.MaxLag < 0 {
 		return fmt.Errorf("target %q check %q: max_rpo/max_lag must not be negative", targetName, c.Name)
+	}
+	if err := validateTimezone(c.Timezone); err != nil {
+		return fmt.Errorf("target %q check %q: %w", targetName, c.Name, err)
 	}
 	if c.MaxRPO == 0 && c.MaxLag > 0 {
 		c.MaxRPO = c.MaxLag

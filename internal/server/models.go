@@ -37,6 +37,17 @@ type InboundResult struct {
 	HasRPOCheck               bool               `json:"has_rpo_check,omitempty"`
 	MaxRPOLagSec              float64            `json:"max_rpo_lag_seconds,omitempty"`
 	RPOViolated               bool               `json:"rpo_violated,omitempty"`
+	FallbackUsed              bool               `json:"fallback_used,omitempty"`
+	FallbackRPOSec            float64            `json:"fallback_rpo_seconds,omitempty"`
+	FallbackMessage           string             `json:"fallback_message,omitempty"`
+	ChaosInjected             bool               `json:"chaos_injected,omitempty"`
+}
+
+// degraded reports whether the target only passed by restoring an older
+// backup. Chaos drills damage the newest backup's copy on purpose, so their
+// fallback is the expected outcome.
+func (r InboundResult) degraded() bool {
+	return r.Passed && r.FallbackUsed && !r.ChaosInjected
 }
 
 // RemediationRecord describes the outcome of an automated disaster recovery remediation playbook.
@@ -64,8 +75,10 @@ type TargetStatus string
 const (
 	StatusHealthy TargetStatus = "healthy"
 	StatusFailed  TargetStatus = "failed"
-	StatusOverdue TargetStatus = "overdue"
-	StatusMuted   TargetStatus = "muted"
+	// StatusDegraded: the newest backup is broken, an older one restored.
+	StatusDegraded TargetStatus = "degraded"
+	StatusOverdue  TargetStatus = "overdue"
+	StatusMuted    TargetStatus = "muted"
 )
 
 // TargetRecord represents a tracked database target and its most recent drill result.
@@ -104,6 +117,9 @@ type TargetRecord struct {
 	HasRPOCheck               bool               `json:"has_rpo_check,omitempty"`
 	MaxRPOLagSec              float64            `json:"max_rpo_lag_seconds,omitempty"`
 	RPOViolated               bool               `json:"rpo_violated,omitempty"`
+	FallbackUsed              bool               `json:"fallback_used,omitempty"`
+	FallbackRPOSec            float64            `json:"fallback_rpo_seconds,omitempty"`
+	FallbackMessage           string             `json:"fallback_message,omitempty"`
 	RecentHistory             []HistoryRecord    `json:"recent_history,omitempty"`
 }
 
@@ -129,6 +145,7 @@ type HistoryRecord struct {
 	HasRPOCheck               bool               `json:"has_rpo_check,omitempty"`
 	MaxRPOLagSec              float64            `json:"max_rpo_lag_seconds,omitempty"`
 	RPOViolated               bool               `json:"rpo_violated,omitempty"`
+	FallbackUsed              bool               `json:"fallback_used,omitempty"`
 	// ReportedBy is the authenticated principal that submitted this result.
 	ReportedBy string `json:"reported_by,omitempty"`
 }
@@ -148,6 +165,7 @@ type Summary struct {
 	TotalTargets    int     `json:"total_targets"`
 	Healthy         int     `json:"healthy"`
 	Failed          int     `json:"failed"`
+	Degraded        int     `json:"degraded"` // passed only via an older backup
 	Overdue         int     `json:"overdue"`
 	Muted           int     `json:"muted"`
 	SLAPercentage   float64 `json:"sla_percentage"`

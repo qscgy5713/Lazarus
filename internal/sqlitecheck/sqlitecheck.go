@@ -21,6 +21,7 @@ import (
 	"lazarus/internal/check"
 	"lazarus/internal/config"
 	"lazarus/internal/decrypt"
+	"lazarus/internal/owned"
 )
 
 var sqliteMagic = []byte("SQLite format 3\x00")
@@ -94,7 +95,7 @@ func PrepareWithOptions(ctx context.Context, file *backup.File, gpgPassphrase, a
 
 	// Use a dedicated temp directory so cleanup also removes any -wal, -shm,
 	// or -journal sidecar files created when sqlite3 opens the database.
-	tmpDir, err := os.MkdirTemp("", "lazarus-sqlite-*")
+	tmpDir, err := owned.MkdirTemp("sqlite")
 	if err != nil {
 		_ = decomp.Close()
 		return "", nil, fmt.Errorf("create temp dir: %w", err)
@@ -125,7 +126,39 @@ func PrepareWithOptions(ctx context.Context, file *backup.File, gpgPassphrase, a
 		return "", nil, fmt.Errorf("close temp file: %w", err)
 	}
 
+	if err := DisableWAL(tmpPath); err != nil {
+		tmpCleanup()
+		return "", nil, err
+	}
 	return tmpPath, tmpCleanup, nil
+}
+
+// DisableWAL clears the write-ahead-log flag in the header of a disposable
+// copy that has no -wal sidecar. Backups of WAL databases keep the flag, and
+// some sqlite3 builds (macOS) can't open such a file with -readonly. With no
+// -wal file the main file is already complete, so only the flag changes.
+func DisableWAL(path string) error {
+	if _, err := os.Stat(path + "-wal"); err == nil {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open sqlite copy: %w", err)
+	}
+	defer f.Close()
+	// Bytes 18 and 19 are the file format write and read versions: 1 is the
+	// rollback journal, 2 is WAL.
+	hdr := make([]byte, 20)
+	if _, err := f.ReadAt(hdr, 0); err != nil || !bytes.HasPrefix(hdr, sqliteMagic) {
+		return nil // not a database; IntegrityCheck reports it properly
+	}
+	if hdr[18] != 2 || hdr[19] != 2 {
+		return nil
+	}
+	if _, err := f.WriteAt([]byte{1, 1}, 18); err != nil {
+		return fmt.Errorf("clear WAL flag on sqlite copy: %w", err)
+	}
+	return nil
 }
 
 // IntegrityCheck runs SQLite's own structural check. A file that isn't

@@ -63,6 +63,9 @@ func Text(w io.Writer, results []verify.Result, quiet bool) bool {
 		if len(r.IncrementalPatchesApplied) > 0 {
 			fmt.Fprintf(w, "      incremental patches: applied %d patch(es) %v\n", len(r.IncrementalPatchesApplied), r.IncrementalPatchesApplied)
 		}
+		if len(r.IncrementalPatchesSkipped) > 0 {
+			fmt.Fprintf(w, "      incremental patches: skipped %d older than the base backup %v\n", len(r.IncrementalPatchesSkipped), r.IncrementalPatchesSkipped)
+		}
 		if r.PeakMemoryBytes > 0 || r.DiskFootprintBytes > 0 {
 			ramStr := "-"
 			if r.PeakMemoryBytes > 0 {
@@ -158,6 +161,7 @@ type jsonResult struct {
 	PeakMemoryBytes           int64                     `json:"peak_memory_bytes,omitempty"`
 	DiskFootprintBytes        int64                     `json:"disk_footprint_bytes,omitempty"`
 	IncrementalPatchesApplied []string                  `json:"incremental_patches_applied,omitempty"`
+	IncrementalPatchesSkipped []string                  `json:"incremental_patches_skipped,omitempty"`
 	Remediation               *verify.RemediationResult `json:"remediation,omitempty"`
 	HasRPOCheck               bool                      `json:"has_rpo_check,omitempty"`
 	MaxRPOLagSec              float64                   `json:"max_rpo_lag_seconds,omitempty"`
@@ -193,6 +197,7 @@ func JSON(w io.Writer, results []verify.Result) bool {
 			PeakMemoryBytes:           r.PeakMemoryBytes,
 			DiskFootprintBytes:        r.DiskFootprintBytes,
 			IncrementalPatchesApplied: r.IncrementalPatchesApplied,
+			IncrementalPatchesSkipped: r.IncrementalPatchesSkipped,
 			Remediation:               r.Remediation,
 			HasRPOCheck:               r.HasRPOCheck,
 			MaxRPOLagSec:              r.MaxRPOLag.Seconds(),
@@ -359,6 +364,9 @@ func StepSummary(w io.Writer, results []verify.Result) error {
 	fmt.Fprintln(w)
 
 	for _, r := range results {
+		if !r.VerifiedAt.IsZero() {
+			fmt.Fprintf(w, "- `%s`: last drill at %s\n\n", escapeMDCell(r.Target), r.VerifiedAt.UTC().Format(time.RFC3339))
+		}
 		if r.ChaosInjected {
 			if r.ChaosPassed {
 				fmt.Fprintf(w, "### 🧪 Chaos Resilience Verified: `%s`\n\n", r.Target)
@@ -438,7 +446,7 @@ func StepSummary(w io.Writer, results []verify.Result) error {
 		}
 	}
 
-	fmt.Fprintf(w, "---\n*Drill verified by [Lazarus](https://github.com/chen-yuju/Lazarus) at %s*\n", time.Now().UTC().Format(time.RFC3339))
+	fmt.Fprintf(w, "---\n*Drill verified by [Lazarus](https://github.com/qscgy5713/Lazarus) at %s*\n", time.Now().UTC().Format(time.RFC3339))
 	return sw.err
 }
 

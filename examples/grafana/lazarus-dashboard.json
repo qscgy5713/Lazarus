@@ -270,7 +270,7 @@
             "inspect": false
           },
           "mappings": [
-            { "options": { "0": { "color": "red", "text": "FAIL" }, "1": { "color": "green", "text": "PASS" }, "2": { "color": "orange", "text": "OVERDUE" }, "3": { "color": "text", "text": "MUTED" } }, "type": "value" }
+            { "options": { "0": { "color": "red", "text": "FAIL" }, "1": { "color": "green", "text": "PASS" }, "2": { "color": "orange", "text": "OVERDUE" }, "3": { "color": "text", "text": "MUTED" }, "4": { "color": "orange", "text": "FALLBACK" } }, "type": "value" }
           ],
           "thresholds": {
             "mode": "absolute",

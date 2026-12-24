@@ -264,3 +264,28 @@ func TestQueryBlocksDotCommandsAndAttach(t *testing.T) {
 		}
 	}
 }
+
+func TestWALModeBackupIsReadable(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 not installed")
+	}
+	src := filepath.Join(t.TempDir(), "wal.db")
+	if out, err := exec.Command("sqlite3", src, "PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (1);").CombinedOutput(); err != nil {
+		t.Fatalf("create: %v: %s", err, out)
+	}
+	before, _ := os.ReadFile(src)
+	if before[18] != 2 {
+		t.Skip("this sqlite3 did not produce a WAL database")
+	}
+	path, cleanup, err := Prepare(context.Background(), &backup.File{Path: src}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if err := IntegrityCheck(context.Background(), path); err != nil {
+		t.Errorf("healthy WAL backup rejected: %v", err)
+	}
+	if after, _ := os.ReadFile(src); string(after) != string(before) {
+		t.Error("the original backup was modified")
+	}
+}

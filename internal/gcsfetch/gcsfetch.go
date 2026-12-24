@@ -152,6 +152,9 @@ func (d *Downloader) Download(ctx context.Context, cfg *config.GCSConfig, destPa
 		return fmt.Errorf("close temp file: %w", err)
 	}
 
+	if err := backup.SetModTime(tmpPath, resp.Header.Get("Last-Modified")); err != nil {
+		return err
+	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		return fmt.Errorf("move completed download to dest %q: %w", destPath, err)
 	}

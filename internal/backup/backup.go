@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -89,6 +90,21 @@ func Identify(path string) (*File, error) {
 		return nil, fmt.Errorf("%q is not a regular file", path)
 	}
 	return parseBackupFile(path, info)
+}
+
+// SetModTime stamps a downloaded backup with the time in the response's
+// Last-Modified header. Otherwise it would carry the download time, and max_age
+// would see even a months-old object as brand new. A missing or malformed
+// header leaves the file as is.
+func SetModTime(path, lastModified string) error {
+	t, err := http.ParseTime(lastModified)
+	if err != nil {
+		return nil
+	}
+	if err := os.Chtimes(path, t, t); err != nil {
+		return fmt.Errorf("set modification time: %w", err)
+	}
+	return nil
 }
 
 type fileCandidate struct {

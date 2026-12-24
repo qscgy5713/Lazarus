@@ -224,7 +224,7 @@ func TestRunKeepsSQLiteTempFileWhenRestoreItselfFails(t *testing.T) {
 	if _, err := os.Stat(tempPath); err != nil {
 		t.Errorf("kept temp file %q should still exist after Run() returns: %v", tempPath, err)
 	}
-	os.Remove(tempPath)
+	os.RemoveAll(filepath.Dir(tempPath))
 }
 
 func int64ptr(v int64) *int64 { return &v }
@@ -356,7 +356,7 @@ func TestRunKeepsSQLiteTempFileOnFailureWhenAsked(t *testing.T) {
 	if _, err := os.Stat(tempPath); err != nil {
 		t.Errorf("kept temp file %q should still exist after Run() returns: %v", tempPath, err)
 	}
-	os.Remove(tempPath) // test cleanup — Run() intentionally left this behind
+	os.RemoveAll(filepath.Dir(tempPath)) // test cleanup — Run() intentionally left this behind
 }
 
 func TestRunCleansUpSQLiteTempFileOnFailureWhenNotAsked(t *testing.T) {

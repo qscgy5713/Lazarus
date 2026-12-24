@@ -295,3 +295,26 @@ func TestParseTimestampPostgresAndSubSecondEpochs(t *testing.T) {
 		t.Fatal("Evaluate with no numeric expectations should fail closed")
 	}
 }
+
+func TestEvaluateRPOTimezone(t *testing.T) {
+	taipei, err := time.LoadLocation("Asia/Taipei")
+	if err != nil {
+		t.Skipf("no tzdata: %v", err)
+	}
+	chk := config.Check{MaxRPO: 10 * time.Hour, Timezone: "Asia/Taipei"}
+	local := func(ago time.Duration) string { return time.Now().Add(-ago).In(taipei).Format("2006-01-02 15:04:05") }
+
+	if passed, lag, _ := EvaluateRPO(local(14*time.Hour), chk); passed || lag.Round(time.Hour) != 14*time.Hour {
+		t.Errorf("14h-old local time: passed=%v lag=%s, want failure at 14h", passed, lag)
+	}
+	if passed, lag, reason := EvaluateRPO(local(time.Hour), chk); !passed || lag.Round(time.Hour) != time.Hour {
+		t.Errorf("1h-old local time: passed=%v lag=%s (%s)", passed, lag, reason)
+	}
+	// An explicit offset wins over the configured zone.
+	if passed, lag, _ := EvaluateRPO(time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), chk); !passed || lag.Round(time.Hour) != time.Hour {
+		t.Errorf("explicit UTC offset: passed=%v lag=%s", passed, lag)
+	}
+	if _, _, reason := EvaluateRPO(local(time.Hour), config.Check{MaxRPO: time.Hour}); !strings.Contains(reason, "set timezone") {
+		t.Errorf("reason = %q, want a hint about timezone", reason)
+	}
+}

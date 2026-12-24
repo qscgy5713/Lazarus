@@ -60,10 +60,14 @@ services:
       # since --rm throws away the container (and anything written to its
       # own filesystem) every time.
       - lazarus-state:/var/lib/lazarus
+      # Redis RDB targets bind-mount a temp file into the sandbox. The host's
+      # daemon resolves that path, so /tmp must be the same on both sides.
+      - /tmp:/tmp
       # WARNING: mounting the host Docker socket grants root-equivalent access
       # to the host Docker daemon. Only use on dedicated, trusted hosts.
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
+      - TZ
       - LAZARUS_WEBHOOK_URL
       - LAZARUS_API_KEY
       - LAZARUS_GPG_PASSPHRASE

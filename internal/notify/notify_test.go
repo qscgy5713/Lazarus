@@ -717,3 +717,33 @@ func TestTelegramHTMLEscapeRespectsLimitAndFallbackHTMLBadge(t *testing.T) {
 		t.Errorf("HTML report missing FALLBACK badge or RPO detail")
 	}
 }
+
+func TestPagerDutySendsOneEventPerTarget(t *testing.T) {
+	actions := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p pagerDutyPayload
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		actions[p.DedupKey] = p.EventAction
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+	n := New(srv.URL, FormatPagerDuty, WhenAlways).WithAPIKey("k")
+	bad := failing("a", verify.StageChecks, "boom")
+	good := verify.Result{Target: "a", Passed: true, Stage: verify.StageDone}
+	other := verify.Result{Target: "b", Passed: true, Stage: verify.StageDone}
+
+	if err := n.Send(context.Background(), []verify.Result{bad, other}); err != nil {
+		t.Fatal(err)
+	}
+	key := n.buildPagerDuty([]verify.Result{bad}).DedupKey
+	if len(actions) != 2 || actions[key] != "trigger" {
+		t.Fatalf("events = %v, want a trigger for a and a separate event for b", actions)
+	}
+	// Recovering in a run with a different set of targets still resolves it.
+	if err := n.Send(context.Background(), []verify.Result{good}); err != nil {
+		t.Fatal(err)
+	}
+	if actions[key] != "resolve" {
+		t.Errorf("action = %q, want resolve", actions[key])
+	}
+}
