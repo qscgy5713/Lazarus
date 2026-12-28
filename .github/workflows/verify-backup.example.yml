@@ -23,7 +23,7 @@ jobs:
 
       - name: Run Lazarus Backup Verification
         # Pin a specific release tag (e.g. @v1.0.0) or full commit SHA in production.
-        uses: qscgy5713/Lazarus@v1.0.0
+        uses: qscgy5713/Lazarus@v1.1.0
         with:
           config: 'lazarus.yml'
           version: 'v1.0.0'
